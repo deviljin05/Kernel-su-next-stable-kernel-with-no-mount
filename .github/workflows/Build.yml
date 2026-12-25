@@ -32,6 +32,15 @@ on:
         required: false
         default: "dev"
 
+      enable_mglru:
+        description: "Backport MGLRU (Multi-Gen LRU) from a patch URL"
+        required: true
+        default: "true"
+      mglru_patch_url:
+        description: "MGLRU .patch URL (single commit or compare range)"
+        required: true
+        default: "https://github.com/Arkael-Dev/arkael-kernel-a12-5.10/commit/d58e81a2a258105c81583ab8c78d8a26809e3c86.patch"
+
 env:
   VERSION: android12-5.10
 
@@ -564,13 +573,36 @@ jobs:
             echo "CONFIG_NET_SCH_CAKE=y"
           } >> gki_defconfig
 
-      - name: Add MGLRU (multi-generational LRU)
+      - name: Backport MGLRU (multi-generational LRU)
+        if: ${{ github.event.inputs.enable_mglru == 'true' }}
+        working-directory: kernel_workspace/common
+        env:
+          MGLRU_URL: ${{ github.event.inputs.mglru_patch_url }}
         run: |
-          cd kernel_workspace/common/arch/arm64/configs
+          set -euo pipefail
+          curl -fLSs --retry 3 -o /tmp/mglru.patch "$MGLRU_URL"
+          echo "===== files changed by MGLRU patch ====="
+          grep '^diff --git' /tmp/mglru.patch | awk '{print $3}' | sed 's|^a/||' | sort -u
+
+          OWN="$GITHUB_WORKSPACE/mglru/vmscan.c"
+          [ -f "$OWN" ] || { echo "::error::mglru/vmscan.c not found in your workflow repo"; exit 1; }
+
+          if grep -q '^config LRU_GEN$' mm/Kconfig; then
+            echo "[skip] source already has MGLRU headers"
+          else
+            # vmscan.c comes from the repo file, everything else from the patch
+            git apply --exclude=mm/vmscan.c --check /tmp/mglru.patch || { echo "::error::MGLRU patch does not apply to this source"; exit 1; }
+            git apply --exclude=mm/vmscan.c /tmp/mglru.patch
+            cp "$OWN" mm/vmscan.c
+          fi
+
+          grep -q '^config LRU_GEN$' mm/Kconfig || { echo "::error::LRU_GEN missing from mm/Kconfig — this patch is only part of the series, use a compare-range URL"; exit 1; }
+          grep -q 'lru_gen' mm/vmscan.c || { echo "::error::mm/vmscan.c has no MGLRU code — patch series is incomplete"; exit 1; }
+
           {
             echo "CONFIG_LRU_GEN=y"
             echo "CONFIG_LRU_GEN_ENABLED=y"
-          } >> gki_defconfig
+          } >> arch/arm64/configs/gki_defconfig
 
       - name: Apply NTSync patches
         working-directory: kernel_workspace/common
@@ -704,11 +736,13 @@ jobs:
           if [ "${{ github.event.inputs.enable_bbg }}" = "true" ]; then REQUIRED="$REQUIRED BBG"; fi
           if [ "${{ github.event.inputs.enable_nomount }}" = "true" ]; then REQUIRED="$REQUIRED NOMOUNT"; fi
 
+          if [ "${{ github.event.inputs.enable_mglru }}" = "true" ]; then REQUIRED="$REQUIRED LRU_GEN LRU_GEN_ENABLED"; fi
+
           FAIL=0
           for c in $REQUIRED; do
             grep -q "^CONFIG_${c}=y$" "$CFG" || { echo "::error::CONFIG_${c}=y missing"; FAIL=1; }
           done
-          for c in LRU_GEN KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_MAP; do
+          for c in KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_MAP; do
             grep -q "^CONFIG_${c}=y$" "$CFG" || echo "::warning::CONFIG_${c} not in final .config (not supported by this source)"
           done
           exit $FAIL
