@@ -28,52 +28,59 @@ on:
         required: true
         default: "true"
       nomount_branch:
-        description: "maxsteeel/nomount branch for kernel/setup.sh (README example uses dev)"
+        description: "maxsteeel/nomount branch for kernel/setup.sh"
         required: false
         default: "dev"
 
 env:
   VERSION: android12-5.10
-  CCACHE_DIR: /home/runner/.ccache
+
+concurrency:
+  group: kernel-build-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-22.04
-    timeout-minutes: 150
+    timeout-minutes: 180
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
       - name: Free up disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
           sudo apt-get clean
+          df -h /
 
       - name: Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y git curl wget bc bison flex libssl-dev \
             build-essential python3 python3-pip libncurses-dev libelf-dev \
-            ccache zip unzip device-tree-compiler
+            zip unzip device-tree-compiler
 
       - name: Install repo tool
         run: |
           mkdir -p ~/bin
-          curl https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
+          curl -fsSL --retry 5 https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
           chmod a+x ~/bin/repo
           echo "$HOME/bin" >> "$GITHUB_PATH"
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
 
-      - name: Set up ccache
-        run: mkdir -p "${{ env.CCACHE_DIR }}"
-
       - name: Sync GKI kernel source
         run: |
+          set -euo pipefail
           mkdir kernel_workspace && cd kernel_workspace
           repo init -u https://android.googlesource.com/kernel/manifest \
             -b common-${{ env.VERSION }}-${{ github.event.inputs.os_patch_level }} --depth=1
-          repo sync -c --current-branch --no-clone-bundle --no-tags -j"$(nproc)"
+          for i in 1 2 3; do
+            repo sync -c --current-branch --no-clone-bundle --no-tags -j"$(nproc)" && exit 0
+            echo "::warning::repo sync attempt $i failed, retrying"
+            sleep 30
+          done
+          exit 1
 
       - name: Detect kernel sublevel
         working-directory: kernel_workspace
@@ -157,12 +164,111 @@ jobs:
       - name: Apply SUSFS kernel patch
         working-directory: kernel_workspace/common
         run: |
-          set -euo pipefail
-          if ! patch -p1 --fuzz=3 < 50_add_susfs_in_gki-android12-5.10.patch; then
-            echo "::error::SUSFS patch failed to apply cleanly — .rej files below:"
-            find . -name "*.rej"
+          set -uo pipefail
+          patch -p1 --fuzz=3 --no-backup-if-mismatch < 50_add_susfs_in_gki-android12-5.10.patch || true
+
+          REJS=$(find . -name "*.rej")
+          if [ -z "$REJS" ]; then
+            echo "[ok] patch applied cleanly"
+            exit 0
+          fi
+
+          echo "===== rejects found, trying auto-fix ====="
+          for r in $REJS; do echo "--- $r ---"; cat "$r"; done
+
+          python3 - <<'PYEOF'
+          import pathlib, sys
+
+          def norm(s):
+              return " ".join(s.split())
+
+          def find_block(lines, block):
+              n = len(block)
+              if n == 0:
+                  return []
+              nb = [norm(x) for x in block]
+              hits = []
+              for i in range(len(lines) - n + 1):
+                  if [norm(x) for x in lines[i:i+n]] == nb:
+                      hits.append(i)
+              return hits
+
+          def apply_hunk(lines, hunk):
+              old = [t for tag, t in hunk if tag in " -"]
+              new = [t for tag, t in hunk if tag in " +"]
+              # 1) full match (context + removed lines)
+              h = find_block(lines, old)
+              if len(h) == 1:
+                  i = h[0]
+                  return lines[:i] + new + lines[i+len(old):]
+              # 2) match only the removed lines
+              rem = [t for tag, t in hunk if tag == "-"]
+              adds = [t for tag, t in hunk if tag == "+"]
+              if rem:
+                  h = find_block(lines, rem)
+                  if len(h) == 1:
+                      i = h[0]
+                      return lines[:i] + adds + lines[i+len(rem):]
+                  return None
+              # 3) pure addition: anchor on surrounding context
+              first = next((k for k, (tag, _) in enumerate(hunk) if tag == "+"), None)
+              if first is None:
+                  return None
+              before = [t for tag, t in hunk[:first] if tag == " "]
+              last_add = max(k for k, (tag, _) in enumerate(hunk) if tag == "+")
+              after = [t for tag, t in hunk[last_add+1:] if tag == " "]
+              for blen in range(len(before), 0, -1):
+                  h = find_block(lines, before[-blen:])
+                  if len(h) == 1:
+                      i = h[0] + blen
+                      return lines[:i] + adds + lines[i:]
+              for alen in range(len(after), 0, -1):
+                  h = find_block(lines, after[:alen])
+                  if len(h) == 1:
+                      i = h[0]
+                      return lines[:i] + adds + lines[i:]
+              return None
+
+          all_ok = True
+          for rej in sorted(pathlib.Path(".").rglob("*.rej")):
+              target = pathlib.Path(str(rej)[:-4])
+              if not target.exists():
+                  print(f"[err] {target} missing")
+                  all_ok = False
+                  continue
+              lines = target.read_text().split("\n")
+              hunks, cur = [], None
+              for l in rej.read_text().split("\n"):
+                  if l.startswith("@@"):
+                      cur = []
+                      hunks.append(cur)
+                      continue
+                  if cur is None or l.startswith("\\"):
+                      continue
+                  if l[:1] in (" ", "+", "-"):
+                      cur.append((l[0], l[1:]))
+              file_ok = True
+              for n, hk in enumerate(hunks, 1):
+                  res = apply_hunk(lines, hk)
+                  if res is None:
+                      print(f"[err] {target}: hunk {n} could not be auto-applied")
+                      file_ok = False
+                  else:
+                      lines = res
+                      print(f"[ok] {target}: hunk {n} applied manually")
+              if file_ok:
+                  target.write_text("\n".join(lines))
+                  rej.unlink()
+              else:
+                  all_ok = False
+          sys.exit(0 if all_ok else 1)
+          PYEOF
+          RC=$?
+          if [ $RC -ne 0 ]; then
+            echo "::error::SUSFS patch rejects could not be auto-fixed"
             exit 1
           fi
+          find . -name "*.orig" -delete
 
       - name: Fix SUSFS set_nameidata argument mismatch
         working-directory: kernel_workspace/common
@@ -194,7 +300,7 @@ jobs:
         working-directory: kernel_workspace/common
         run: |
           set -euo pipefail
-          curl -LSs "https://raw.githubusercontent.com/pershoot/KernelSU-Next/${{ github.event.inputs.ksun_branch }}/kernel/setup.sh" | bash -s "${{ github.event.inputs.ksun_branch }}"
+          curl -fLSs --retry 3 "https://raw.githubusercontent.com/pershoot/KernelSU-Next/${{ github.event.inputs.ksun_branch }}/kernel/setup.sh" | bash -s "${{ github.event.inputs.ksun_branch }}"
 
           [ -d KernelSU-Next/kernel ] || { echo "::error::KernelSU-Next/kernel missing after setup"; exit 1; }
           [ -e drivers/kernelsu ] || { echo "::error::drivers/kernelsu symlink missing"; exit 1; }
@@ -231,12 +337,62 @@ jobs:
                                                      u16 tclass, u32 permissions, const char *reason) = NULL;
            static void (*context_struct_compute_av_fn)(struct policydb *policydb, struct context *scontext,
           STATIC_PATCH_EOF
-          patch -p1 --forward < static.patch || echo "::warning::static.patch did not apply — may already be fixed upstream, not fatal"
-          rm -f static.patch static.patch.orig
+          # dry-run first so a mismatch never leaves a half-patched file
+          if patch -p1 --forward --dry-run < static.patch >/dev/null; then
+            patch -p1 --forward < static.patch
+          else
+            echo "::warning::static.patch skipped — may already be fixed upstream"
+          fi
+          rm -f static.patch
 
-      # ============================================================
-      # NoMount (built-in)
-      # ============================================================
+      - name: Align KernelSU-Next with SUSFS API names (sus_path -> priority)
+        working-directory: kernel_workspace/common
+        run: |
+          set -euo pipefail
+          rename_if_needed() {
+            local OLD="$1" NEW="$2"
+            if grep -rqsw "$OLD" include/ fs/susfs.c; then
+              echo "[skip] SUSFS already provides $OLD"
+            elif grep -rqsw "$NEW" include/ fs/susfs.c; then
+              echo "[ok] $OLD -> $NEW"
+              grep -rlw "$OLD" KernelSU-Next/kernel | xargs -r sed -i "s/\b$OLD\b/$NEW/g"
+            else
+              echo "::warning::neither $OLD nor $NEW found in SUSFS"
+            fi
+          }
+          rename_if_needed susfs_parse_sus_path_app_strings   susfs_parse_priority_app_strings
+
+          python3 - <<'PYEOF'
+          import pathlib, re
+          p = pathlib.Path("KernelSU-Next/kernel/supercall/dispatch.c")
+          if not p.exists():
+              print("[warn] dispatch.c not found")
+              raise SystemExit(0)
+          lines = p.read_text().split("\n")
+          has_new = any("case CMD_SUSFS_SET_PRIORITY_UID_FILTER" in l for l in lines)
+          out, i, removed = [], 0, 0
+          while i < len(lines):
+              l = lines[i]
+              if has_new and re.match(r"\s*case\s+CMD_SUSFS_SET_SUS_PATH_UID_FILTER\s*:", l):
+                  j = i + 1
+                  while j < len(lines) and not re.match(r"\s*(break|return)\b", lines[j]) and not re.match(r"\s*case\s", lines[j]):
+                      j += 1
+                  if j < len(lines) and re.match(r"\s*(break|return)\b", lines[j]):
+                      j += 1
+                  removed += 1
+                  i = j
+                  continue
+              out.append(l)
+              i += 1
+          p.write_text("\n".join(out))
+          print(f"[ok] removed {removed} old sus_path_uid_filter case(s)")
+          PYEOF
+
+          echo "===== susfs symbols used by KSU-Next but missing in SUSFS ====="
+          for s in $(grep -rhoE '\b(susfs_[a-z0-9_]+|CMD_SUSFS_[A-Z0-9_]+)' KernelSU-Next/kernel | sort -u); do
+            grep -rqsw "$s" include/ fs/susfs.c || echo "MISSING: $s"
+          done
+
       - name: Integrate NoMount (built-in)
         if: ${{ github.event.inputs.enable_nomount == 'true' }}
         working-directory: kernel_workspace/common
@@ -246,7 +402,7 @@ jobs:
           set -euo pipefail
           NM_BRANCH="${NM_BRANCH:-dev}"
 
-          curl -fsSL "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/${NM_BRANCH}/kernel/setup.sh" | bash -s "${NM_BRANCH}" \
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/${NM_BRANCH}/kernel/setup.sh" | bash -s "${NM_BRANCH}" \
             || echo "::warning::NoMount setup.sh failed — trying manual integration"
 
           if [ ! -f fs/nomount/Kconfig ] || ! grep -q 'nomount' fs/Makefile || ! grep -q 'nomount' fs/Kconfig; then
@@ -270,32 +426,10 @@ jobs:
         working-directory: kernel_workspace
         run: |
           set -euo pipefail
-          wget -O- https://github.com/vc-teahouse/Baseband-guard/raw/main/setup.sh | bash
-
-      - name: Configure Baseband Guard LSM
-        if: ${{ github.event.inputs.enable_bbg == 'true' }}
-        working-directory: kernel_workspace
-        run: |
-          set -euo pipefail
+          wget --tries=3 -O- https://github.com/vc-teahouse/Baseband-guard/raw/main/setup.sh | bash
           sed -i '/^config LSM$/,/^[[:space:]]*help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' common/security/Kconfig
-
-      - name: Verify BBG installation
-        if: ${{ github.event.inputs.enable_bbg == 'true' }}
-        working-directory: kernel_workspace
-        run: |
-          set -euo pipefail
-          if grep -q "baseband_guard" common/security/Kconfig; then
-            echo "✓ BBG registered in common/security/Kconfig"
-          else
-            echo "::error::baseband_guard not found in common/security/Kconfig"
-            exit 1
-          fi
-
-      - name: Enable BBG config
-        if: ${{ github.event.inputs.enable_bbg == 'true' }}
-        run: |
-          cd kernel_workspace/common/arch/arm64/configs
-          echo "CONFIG_BBG=y" >> gki_defconfig
+          grep -q "baseband_guard" common/security/Kconfig || { echo "::error::baseband_guard not registered in Kconfig"; exit 1; }
+          echo "CONFIG_BBG=y" >> common/arch/arm64/configs/gki_defconfig
 
       - name: Apply BBRv3 backport
         working-directory: kernel_workspace/common
@@ -423,58 +557,12 @@ jobs:
             echo "CONFIG_TCP_CONG_BIC=y"
             echo "CONFIG_TCP_CONG_WESTWOOD=y"
             echo "CONFIG_TCP_CONG_HTCP=y"
-            [ -f "$GITHUB_WORKSPACE/kernel_workspace/common/net/ipv4/tcp_bbr3.c" ] && echo "CONFIG_TCP_CONG_BBR3=y"
+            if [ -f "$GITHUB_WORKSPACE/kernel_workspace/common/net/ipv4/tcp_bbr3.c" ]; then echo "CONFIG_TCP_CONG_BBR3=y"; fi
             echo 'CONFIG_DEFAULT_TCP_CONG="bbr"'
             echo "CONFIG_NET_SCH_FQ=y"
             echo "CONFIG_NET_SCH_FQ_CODEL=y"
             echo "CONFIG_NET_SCH_CAKE=y"
           } >> gki_defconfig
-
-      - name: Apply safe daily-use optimizations
-        working-directory: kernel_workspace/common
-        run: |
-          set -euo pipefail
-          patch_default() {
-            local label="$1" old_re="$2" new="$3"; shift 3
-            local files=("$@")
-            local d='/'
-            for f in "${files[@]}"; do
-              [ -f "$f" ] || continue
-              if grep -qE -- "$old_re" "$f"; then
-                if sed -i -E "s${d}${old_re}${d}${new}${d}" "$f"; then
-                  echo "  [ok] ${label} (in $f)"
-                  return 0
-                fi
-              fi
-            done
-            echo "::warning::'${label}' pattern not found, skipped"
-            return 1
-          }
-
-          patch_default "freeze_timeout_msecs 20000->1000" \
-            'freeze_timeout_msecs[[:space:]]*=[[:space:]]*20[[:space:]]*\*[[:space:]]*MSEC_PER_SEC;' \
-            'freeze_timeout_msecs = 1 * MSEC_PER_SEC;' \
-            kernel/power/process.c kernel/power/main.c kernel/power/suspend.c || true
-
-          patch_default "F2FS urgent GC sleep 500->50" \
-            '#define[[:space:]]+DEF_GC_THREAD_URGENT_SLEEP_TIME[[:space:]]+500' \
-            '#define DEF_GC_THREAD_URGENT_SLEEP_TIME\t50' \
-            fs/f2fs/gc.h fs/f2fs/f2fs.h || true
-
-          patch_default "ext4/jbd2 commit interval 5s->30s" \
-            '#define[[:space:]]+JBD2_DEFAULT_MAX_COMMIT_AGE[[:space:]]+5' \
-            '#define JBD2_DEFAULT_MAX_COMMIT_AGE\t30' \
-            include/linux/jbd2.h fs/jbd2/journal.c || true
-
-          patch_default "vm_swappiness 60->30" \
-            'int[[:space:]]+vm_swappiness[[:space:]]*=[[:space:]]*60;' \
-            'int vm_swappiness = 30;' \
-            mm/vmscan.c || true
-
-          patch_default "vfs_cache_pressure default 100->50" \
-            'int[[:space:]]+sysctl_vfs_cache_pressure[[:space:]]+__read_mostly[[:space:]]*=[[:space:]]*100;' \
-            'int sysctl_vfs_cache_pressure __read_mostly = 50;' \
-            fs/dcache.c || true
 
       - name: Add MGLRU (multi-generational LRU)
         run: |
@@ -488,40 +576,40 @@ jobs:
         working-directory: kernel_workspace/common
         run: |
           set -euo pipefail
+          WK=https://raw.githubusercontent.com/WildKernels
           if [ "${SUBLEVEL}" -le "208" ]; then
-            curl -LSs -o /tmp/0003-lockdep-assert-none-held.patch https://raw.githubusercontent.com/WildKernels/GKI_KernelSU_SUSFS/main/.github/actions/ntsync/patches/0003-lockdep-assert-none-held.patch
-            patch -p1 -N < /tmp/0003-lockdep-assert-none-held.patch || echo "::warning::lockdep fix did not apply"
+            curl -fLSs --retry 3 -o /tmp/lockdep.patch $WK/GKI_KernelSU_SUSFS/main/.github/actions/ntsync/patches/0003-lockdep-assert-none-held.patch
+            if patch -p1 -N --dry-run < /tmp/lockdep.patch >/dev/null; then
+              patch -p1 -N < /tmp/lockdep.patch
+            else
+              echo "::warning::lockdep fix skipped (may already be present)"
+            fi
           fi
-          curl -LSs -o /tmp/ntsync_compat_android12-5.10.patch https://raw.githubusercontent.com/WildKernels/kernel_patches/main/common/ntsync/ntsync_compat_android12-5.10.patch
-          patch -p1 < /tmp/ntsync_compat_android12-5.10.patch || echo "::warning::ntsync compat patch had rejects"
-          curl -LSs -o /tmp/ntsync_base.patch https://raw.githubusercontent.com/WildKernels/kernel_patches/main/common/ntsync/ntsync_base.patch
-          patch -p1 < /tmp/ntsync_base.patch || echo "::warning::ntsync base patch had rejects"
+          for p in ntsync_compat_android12-5.10.patch ntsync_base.patch; do
+            curl -fLSs --retry 3 -o "/tmp/$p" "$WK/kernel_patches/main/common/ntsync/$p"
+            patch -p1 --forward < "/tmp/$p" || { echo "::error::$p failed — refusing to build a half-patched kernel"; exit 1; }
+          done
           echo "CONFIG_NTSYNC=y" >> arch/arm64/configs/gki_defconfig
 
       - name: Apply Droidspaces kABI-safe patches
         working-directory: kernel_workspace/common
         run: |
           set -euo pipefail
-          DROIDSPACES_KABI_OK="true"
-          curl -fsSL -o /tmp/droidspaces_sysvipc_kabi.patch https://raw.githubusercontent.com/ravindu644/Droidspaces-OSS/main/Documentation/resources/kernel-patches/GKI/below-kernel-6.12/001.GKI-below-6.12-fix_sysvipc_kabi_6_7_8.patch
-          if ! patch -p1 < /tmp/droidspaces_sysvipc_kabi.patch; then DROIDSPACES_KABI_OK="false"; fi
-          curl -fsSL -o /tmp/droidspaces_posix_mqueue_kabi.patch https://raw.githubusercontent.com/ravindu644/Droidspaces-OSS/main/Documentation/resources/kernel-patches/GKI/below-kernel-6.12/002.5.10_or_lower_use_android_abi_padding_for_posix_mqueue.patch
-          if ! patch -p1 < /tmp/droidspaces_posix_mqueue_kabi.patch; then DROIDSPACES_KABI_OK="false"; fi
-          echo "DROIDSPACES_KABI_OK=${DROIDSPACES_KABI_OK}" >> "$GITHUB_ENV"
+          BASE=https://raw.githubusercontent.com/ravindu644/Droidspaces-OSS/main/Documentation/resources/kernel-patches/GKI/below-kernel-6.12
+          for p in 001.GKI-below-6.12-fix_sysvipc_kabi_6_7_8.patch 002.5.10_or_lower_use_android_abi_padding_for_posix_mqueue.patch; do
+            curl -fsSL --retry 3 -o "/tmp/$p" "$BASE/$p"
+            patch -p1 --forward < "/tmp/$p" || { echo "::error::$p failed — SYSVIPC without it can bootloop"; exit 1; }
+          done
 
       - name: Set Droidspaces configs
         run: |
           cd kernel_workspace/common/arch/arm64/configs
-          if [ "${DROIDSPACES_KABI_OK}" = "true" ]; then
-            {
-              echo "CONFIG_SYSVIPC=y"
-              echo "CONFIG_SYSVIPC_SYSCTL=y"
-              echo "CONFIG_POSIX_MQUEUE=y"
-              echo "CONFIG_POSIX_MQUEUE_SYSCTL=y"
-              echo "CONFIG_IPC_NS=y"
-            } >> gki_defconfig
-          fi
           {
+            echo "CONFIG_SYSVIPC=y"
+            echo "CONFIG_SYSVIPC_SYSCTL=y"
+            echo "CONFIG_POSIX_MQUEUE=y"
+            echo "CONFIG_POSIX_MQUEUE_SYSCTL=y"
+            echo "CONFIG_IPC_NS=y"
             echo "CONFIG_NAMESPACES=y"
             echo "CONFIG_NET_NS=y"
             echo "CONFIG_CGROUPS=y"
@@ -584,15 +672,14 @@ jobs:
         working-directory: kernel_workspace
         run: |
           set -euo pipefail
-          LLD_PATH=$(find prebuilts-master -type f -name 'ld.lld' | head -n1)
-          if [ -n "$LLD_PATH" ]; then
+          FOUND=0
+          while IFS= read -r LLD_PATH; do
             BIN_DIR=$(dirname "$LLD_PATH")
             [ -e "$BIN_DIR/ld" ] || ln -s ld.lld "$BIN_DIR/ld"
             echo "Symlinked ld -> ld.lld in $BIN_DIR"
-            echo "CLANG_BIN_DIR=${BIN_DIR}" >> "$GITHUB_ENV"
-          else
-            echo "::warning::no ld.lld found under prebuilts-master"
-          fi
+            FOUND=1
+          done < <(find prebuilts-master -name 'ld.lld')
+          [ "$FOUND" -eq 1 ] || echo "::warning::no ld.lld found under prebuilts-master"
 
       - name: Build kernel
         working-directory: kernel_workspace
@@ -603,19 +690,28 @@ jobs:
           LTO=thin \
           SKIP_MRPROPER=1 \
           BUILD_CONFIG=common/build.config.gki.aarch64 \
-          USE_CCACHE=1 \
-          CCACHE_DIR="${{ env.CCACHE_DIR }}" \
           build/build.sh -j"$(nproc)"
 
-      - name: Verify NoMount is built into the kernel
-        if: ${{ github.event.inputs.enable_nomount == 'true' }}
+      - name: Verify features in final .config
         working-directory: kernel_workspace
         run: |
           set -euo pipefail
           CFG="$(find out -name .config -path '*common*' | head -n1)"
           [ -n "$CFG" ] || { echo "::error::final .config not found under out/"; exit 1; }
-          grep -q '^CONFIG_NOMOUNT=y$' "$CFG" || { echo "::error::CONFIG_NOMOUNT=y is missing from the final .config (dropped by a Kconfig dependency?)"; exit 1; }
-          grep -E '^CONFIG_(KSU|NOMOUNT)' "$CFG"
+          echo "CFG_PATH=kernel_workspace/${CFG}" >> "$GITHUB_ENV"
+
+          REQUIRED="KSU KSU_SUSFS NTSYNC TCP_CONG_BBR SYSVIPC POSIX_MQUEUE IPC_NS PID_NS USER_NS"
+          if [ "${{ github.event.inputs.enable_bbg }}" = "true" ]; then REQUIRED="$REQUIRED BBG"; fi
+          if [ "${{ github.event.inputs.enable_nomount }}" = "true" ]; then REQUIRED="$REQUIRED NOMOUNT"; fi
+
+          FAIL=0
+          for c in $REQUIRED; do
+            grep -q "^CONFIG_${c}=y$" "$CFG" || { echo "::error::CONFIG_${c}=y missing"; FAIL=1; }
+          done
+          for c in LRU_GEN KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_MAP; do
+            grep -q "^CONFIG_${c}=y$" "$CFG" || echo "::warning::CONFIG_${c} not in final .config (not supported by this source)"
+          done
+          exit $FAIL
 
       - name: Locate built Image
         working-directory: kernel_workspace
@@ -632,9 +728,13 @@ jobs:
           set -euo pipefail
           git clone --depth=1 https://github.com/WildKernels/AnyKernel3.git -b gki-2.0 ak3
           cp "${{ env.IMG_PATH }}" ak3/Image
+          cp "${{ env.CFG_PATH }}" kernel.config
           cd ak3
-          zip -r9 -q "$GITHUB_WORKSPACE/${{ github.event.inputs.device_name }}-KSUNext-android12-5.10-susfs${SUSFS_COMMIT:0:8}.zip" . -x ".git*"
-          ls -lh "$GITHUB_WORKSPACE"/*.zip
+          ZIP="${{ github.event.inputs.device_name }}-KSUNext-android12-5.10.${SUBLEVEL}-susfs${SUSFS_COMMIT:0:8}.zip"
+          zip -r9 -q "$GITHUB_WORKSPACE/$ZIP" . -x ".git*"
+          cd "$GITHUB_WORKSPACE"
+          sha256sum "$ZIP" > SHA256SUMS
+          ls -lh "$ZIP"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -642,5 +742,7 @@ jobs:
           name: ${{ github.event.inputs.device_name }}-build
           path: |
             ${{ github.workspace }}/*.zip
+            ${{ github.workspace }}/kernel.config
+            ${{ github.workspace }}/SHA256SUMS
           if-no-files-found: error
           retention-days: 14
