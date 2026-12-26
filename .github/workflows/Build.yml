@@ -22,7 +22,7 @@ on:
       enable_bbg:
         description: "Enable Baseband Guard (BBG)"
         required: true
-        default: "true"
+        default: "false"
       enable_nomount:
         description: "Built-in NoMount (CONFIG_NOMOUNT=y) from maxsteeel/nomount"
         required: true
@@ -31,6 +31,14 @@ on:
         description: "maxsteeel/nomount branch for kernel/setup.sh"
         required: false
         default: "dev"
+      enable_hz300:
+        description: "Kernel timer 300Hz (false = stock 250Hz)"
+        required: true
+        default: "true"
+      disable_io_sched:
+        description: "Remove mq-deadline/kyber/BFQ (I/O scheduler = none)"
+        required: true
+        default: "true"
 
 env:
   VERSION: android12-5.10
@@ -620,6 +628,144 @@ jobs:
             echo "CONFIG_TMPFS_XATTR=y"
           } >> gki_defconfig
 
+      - name: Add touch boost and gaming tweak
+        working-directory: kernel_workspace/common
+        run: |
+          set -euo pipefail
+          cat > drivers/input/tboost.c <<'TBOOST_EOF'
+          // SPDX-License-Identifier: GPL-2.0
+          #include <linux/cpufreq.h>
+          #include <linux/input.h>
+          #include <linux/module.h>
+          #include <linux/mutex.h>
+          #include <linux/pm_qos.h>
+          #include <linux/slab.h>
+          #include <linux/workqueue.h>
+
+          static unsigned int boost_pct = 60; /* % of max freq, 0 = off */
+          module_param(boost_pct, uint, 0644);
+          static unsigned int boost_ms = 80;
+          module_param(boost_ms, uint, 0644);
+
+          static struct freq_qos_request reqs[NR_CPUS];
+          static DEFINE_MUTEX(tb_lock);
+
+          static void tb_apply(bool on)
+          {
+              struct cpufreq_policy *p;
+              unsigned int cpu, pct = min(boost_pct, 100U);
+              s32 khz;
+
+              mutex_lock(&tb_lock);
+              for_each_possible_cpu(cpu) {
+                  p = cpufreq_cpu_get(cpu);
+                  if (!p)
+                      continue;
+                  if (cpu == cpumask_first(p->related_cpus)) {
+                      khz = on ? p->cpuinfo.max_freq / 100 * pct : 0;
+                      if (freq_qos_request_active(&reqs[cpu]))
+                          freq_qos_update_request(&reqs[cpu], khz);
+                      else
+                          freq_qos_add_request(&p->constraints, &reqs[cpu],
+                                               FREQ_QOS_MIN, khz);
+                  }
+                  cpufreq_cpu_put(p);
+              }
+              mutex_unlock(&tb_lock);
+          }
+
+          static void tb_on(struct work_struct *w) { tb_apply(true); }
+          static void tb_off(struct work_struct *w) { tb_apply(false); }
+          static DECLARE_WORK(on_work, tb_on);
+          static DECLARE_DELAYED_WORK(off_work, tb_off);
+
+          static void tb_event(struct input_handle *h, unsigned int type,
+                               unsigned int code, int value)
+          {
+              if (type != EV_ABS || !boost_pct)
+                  return;
+              queue_work(system_highpri_wq, &on_work);
+              mod_delayed_work(system_highpri_wq, &off_work,
+                               msecs_to_jiffies(boost_ms));
+          }
+
+          static int tb_connect(struct input_handler *handler, struct input_dev *dev,
+                                const struct input_device_id *id)
+          {
+              struct input_handle *h = kzalloc(sizeof(*h), GFP_KERNEL);
+              int err;
+
+              if (!h)
+                  return -ENOMEM;
+              h->dev = dev;
+              h->handler = handler;
+              h->name = "tboost";
+              err = input_register_handle(h);
+              if (err)
+                  goto free;
+              err = input_open_device(h);
+              if (err)
+                  goto unregister;
+              return 0;
+          unregister:
+              input_unregister_handle(h);
+          free:
+              kfree(h);
+              return err;
+          }
+
+          static void tb_disconnect(struct input_handle *h)
+          {
+              input_close_device(h);
+              input_unregister_handle(h);
+              kfree(h);
+          }
+
+          static const struct input_device_id tb_ids[] = {
+              {
+                  .flags = INPUT_DEVICE_ID_MATCH_EVBIT |
+                           INPUT_DEVICE_ID_MATCH_ABSBIT,
+                  .evbit = { BIT_MASK(EV_ABS) },
+                  .absbit = { [BIT_WORD(ABS_MT_POSITION_X)] =
+                              BIT_MASK(ABS_MT_POSITION_X) },
+              },
+              { }
+          };
+
+          static struct input_handler tb_handler = {
+              .event = tb_event,
+              .connect = tb_connect,
+              .disconnect = tb_disconnect,
+              .name = "tboost",
+              .id_table = tb_ids,
+          };
+
+          static int __init tb_init(void)
+          {
+              return input_register_handler(&tb_handler);
+          }
+          late_initcall(tb_init);
+          MODULE_LICENSE("GPL");
+          TBOOST_EOF
+          grep -q 'tboost.o' drivers/input/Makefile || echo 'obj-y += tboost.o' >> drivers/input/Makefile
+          echo "# CONFIG_WQ_POWER_EFFICIENT_DEFAULT is not set" >> arch/arm64/configs/gki_defconfig
+
+      - name: Set governor, timer and I/O configs
+        working-directory: kernel_workspace/common/arch/arm64/configs
+        run: |
+          set -euo pipefail
+          echo "CONFIG_CPU_FREQ_GOV_SCHEDUTIL=y" >> gki_defconfig
+          echo "CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y" >> gki_defconfig
+          if [ "${{ github.event.inputs.enable_hz300 }}" = "true" ]; then
+            echo "# CONFIG_HZ_250 is not set" >> gki_defconfig
+            echo "CONFIG_HZ_300=y" >> gki_defconfig
+          fi
+          if [ "${{ github.event.inputs.disable_io_sched }}" = "true" ]; then
+            for c in MQ_IOSCHED_DEADLINE MQ_IOSCHED_KYBER IOSCHED_BFQ; do
+              echo "# CONFIG_${c} is not set" >> gki_defconfig
+            done
+          fi
+
       - name: Clean dirty flag
         working-directory: kernel_workspace
         run: |
@@ -704,6 +850,15 @@ jobs:
           for c in KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_MAP; do
             grep -q "^CONFIG_${c}=y$" "$CFG" || echo "::warning::CONFIG_${c} not in final .config (not supported by this source)"
           done
+          if [ "${{ github.event.inputs.enable_hz300 }}" = "true" ]; then
+            grep -q "^CONFIG_HZ=300$" "$CFG" || { echo "::error::HZ is not 300"; FAIL=1; }
+          fi
+          if [ "${{ github.event.inputs.disable_io_sched }}" = "true" ]; then
+            if grep -qE "^CONFIG_(MQ_IOSCHED_DEADLINE|MQ_IOSCHED_KYBER|IOSCHED_BFQ)=" "$CFG"; then
+              echo "::error::I/O scheduler still enabled"; FAIL=1
+            fi
+          fi
+          [ -n "$(find out -name tboost.o)" ] || { echo "::error::tboost.o not built"; FAIL=1; }
           exit $FAIL
 
       - name: Locate built Image
@@ -722,6 +877,78 @@ jobs:
           git clone --depth=1 https://github.com/WildKernels/AnyKernel3.git -b gki-2.0 ak3
           cp "${{ env.IMG_PATH }}" ak3/Image
           cp "${{ env.CFG_PATH }}" kernel.config
+          cat > ak3/zenith_auto.sh <<'SERVICE_EOF'
+          #!/system/bin/sh
+          GAMES="com.tencent.ig com.pubg.imobile com.pubg.krmobile com.vng.pubgmobile com.rekoo.pubgm"
+          T=/sys/module/tboost/parameters
+          LOG=/data/local/tmp/zenith.log
+
+          until [ "$(getprop sys.boot_completed)" = "1" ]; do sleep 5; done
+          sleep 30
+
+          # schedutil ki stock values yaad rakho
+          STOCK=""
+          for f in /sys/devices/system/cpu/cpufreq/policy*/schedutil/rate_limit_us; do
+            [ -f "$f" ] && STOCK="$STOCK $f:$(cat "$f")"
+          done
+
+          U=/dev/cpuctl/top-app/cpu.uclamp.min
+          USTOCK=""
+          extras() {
+            if [ "$1" = game ]; then
+              [ -f $U ] && { USTOCK=$(cat $U); echo 20 > $U; }
+              cmd game mode performance "$pkg" >/dev/null 2>&1
+              cmd wifi force-low-latency-mode enabled >/dev/null 2>&1
+            else
+              [ -n "$USTOCK" ] && echo "$USTOCK" > $U
+              cmd wifi force-low-latency-mode disabled >/dev/null 2>&1
+            fi
+          }
+          echo 0 > /proc/sys/net/ipv4/tcp_slow_start_after_idle 2>/dev/null
+          
+          apply() {
+            extras "$1"
+            if [ "$1" = game ]; then pct=70; ms=150; else pct=40; ms=60; fi
+            [ -d $T ] && { echo $pct > $T/boost_pct; echo $ms > $T/boost_ms; }
+            for e in $STOCK; do
+              f=${e%:*}; v=${e##*:}
+              [ "$1" = game ] && v=500
+              echo "$v" > "$f" 2>/dev/null
+            done
+            echo "$(date) profile=$1" > $LOG
+          }
+
+          cur=""
+          hot=0
+          while true; do
+            want=daily
+            top=$(dumpsys activity activities 2>/dev/null | grep -m1 -E 'topResumedActivity|mResumedActivity|ResumedActivity:')
+            for g in $GAMES; do
+              case "$top" in *" $g/"*) want=game; pkg=$g ;; esac
+            done
+            # 44C par daily profile, 41C se neeche wapas game
+            temp=$(cat /sys/class/power_supply/battery/temp 2>/dev/null)
+            [ "${temp:-0}" -ge 440 ] && hot=1
+            [ "${temp:-0}" -le 410 ] && hot=0
+            [ $hot = 1 ] && want=daily
+            [ "$want" != "$cur" ] && { apply $want; cur=$want; }
+            sleep 5
+          done
+          SERVICE_EOF
+          sh -n ak3/zenith_auto.sh
+          cat >> ak3/anykernel.sh <<'HOOK_EOF'
+
+          # install auto game profile (runs at boot via KernelSU service.d)
+          if [ -d /data/adb ]; then
+            mkdir -p /data/adb/service.d
+            cp "${AKHOME:-$home}/zenith_auto.sh" /data/adb/service.d/zenith_auto.sh
+            chmod 755 /data/adb/service.d/zenith_auto.sh
+            [ -d /data/adb/modules/zenith_auto ] && touch /data/adb/modules/zenith_auto/remove
+            ui_print "  -> Auto game profile installed"
+          else
+            ui_print "  -> /data not available: auto game profile NOT installed"
+          fi
+          HOOK_EOF
           cd ak3
           ZIP="${{ github.event.inputs.device_name }}-KSUNext-android12-5.10.${SUBLEVEL}-susfs${SUSFS_COMMIT:0:8}.zip"
           zip -r9 -q "$GITHUB_WORKSPACE/$ZIP" . -x ".git*"
