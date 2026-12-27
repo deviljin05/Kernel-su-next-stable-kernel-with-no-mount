@@ -565,8 +565,12 @@ jobs:
             echo "CONFIG_TCP_CONG_BIC=y"
             echo "CONFIG_TCP_CONG_WESTWOOD=y"
             echo "CONFIG_TCP_CONG_HTCP=y"
-            if [ -f "$GITHUB_WORKSPACE/kernel_workspace/common/net/ipv4/tcp_bbr3.c" ]; then echo "CONFIG_TCP_CONG_BBR3=y"; fi
-            echo 'CONFIG_DEFAULT_TCP_CONG="bbr"'
+            if [ -f "$GITHUB_WORKSPACE/kernel_workspace/common/net/ipv4/tcp_bbr3.c" ]; then
+              echo "CONFIG_TCP_CONG_BBR3=y"
+              echo "CONFIG_DEFAULT_BBR3=y"
+            else
+              echo "CONFIG_DEFAULT_BBR=y"
+            fi
             echo "CONFIG_NET_SCH_FQ=y"
             echo "CONFIG_NET_SCH_FQ_CODEL=y"
             echo "CONFIG_NET_SCH_CAKE=y"
@@ -766,6 +770,143 @@ jobs:
             done
           fi
 
+      - name: Add zenith governor
+        working-directory: kernel_workspace/common
+        run: |
+          cat > drivers/cpufreq/cpufreq_zenith.c <<'ZEN_EOF'
+          // SPDX-License-Identifier: GPL-2.0
+          /* zenith: simple load based governor */
+          #include <linux/cpufreq.h>
+          #include <linux/math64.h>
+          #include <linux/module.h>
+          #include <linux/slab.h>
+          #include <linux/workqueue.h>
+
+          static unsigned int up_load = 75;	/* is load par max freq */
+          module_param(up_load, uint, 0644);
+          static unsigned int sample_ms = 20;
+          module_param(sample_ms, uint, 0644);
+          static unsigned int down_samples = 3;	/* freq girane se pehle intezar */
+          module_param(down_samples, uint, 0644);
+
+          struct zn_policy {
+          	struct cpufreq_policy *policy;
+          	struct delayed_work work;
+          	struct mutex lock;
+          	unsigned int low;
+          	u64 idle[NR_CPUS];
+          	u64 wall[NR_CPUS];
+          };
+
+          static unsigned long zn_delay(void)
+          {
+          	return msecs_to_jiffies(clamp(sample_ms, 10U, 200U));
+          }
+
+          static unsigned int zn_load(struct zn_policy *z)
+          {
+          	unsigned int cpu, load, max_load = 0;
+
+          	for_each_cpu(cpu, z->policy->cpus) {
+          		u64 wall, idle = get_cpu_idle_time(cpu, &wall, 1);
+          		u64 dw = wall - z->wall[cpu], di = idle - z->idle[cpu];
+
+          		z->wall[cpu] = wall;
+          		z->idle[cpu] = idle;
+          		if (!dw || di > dw)
+          			continue;
+          		load = div64_u64(100 * (dw - di), dw);
+          		max_load = max(max_load, load);
+          	}
+          	return max_load;
+          }
+
+          static void zn_work(struct work_struct *work)
+          {
+          	struct zn_policy *z = container_of(to_delayed_work(work),
+          					   struct zn_policy, work);
+          	struct cpufreq_policy *p = z->policy;
+          	unsigned int up, load, next;
+
+          	mutex_lock(&z->lock);
+          	up = clamp(up_load, 10U, 100U);
+          	load = zn_load(z);
+          	if (load >= up) {
+          		next = p->max;
+          		z->low = 0;
+          	} else {
+          		next = div_u64((u64)p->cpuinfo.max_freq * load, up);
+          		if (next >= p->cur)
+          			z->low = 0;
+          		else if (++z->low < down_samples)
+          			next = p->cur;
+          	}
+          	__cpufreq_driver_target(p, next, CPUFREQ_RELATION_L);
+          	mutex_unlock(&z->lock);
+          	schedule_delayed_work(&z->work, zn_delay());
+          }
+
+          static int zn_init(struct cpufreq_policy *p)
+          {
+          	struct zn_policy *z = kzalloc(sizeof(*z), GFP_KERNEL);
+
+          	if (!z)
+          		return -ENOMEM;
+          	z->policy = p;
+          	mutex_init(&z->lock);
+          	INIT_DELAYED_WORK(&z->work, zn_work);
+          	p->governor_data = z;
+          	return 0;
+          }
+
+          static void zn_exit(struct cpufreq_policy *p)
+          {
+          	kfree(p->governor_data);
+          	p->governor_data = NULL;
+          }
+
+          static int zn_start(struct cpufreq_policy *p)
+          {
+          	struct zn_policy *z = p->governor_data;
+
+          	z->low = 0;
+          	zn_load(z);
+          	schedule_delayed_work(&z->work, zn_delay());
+          	return 0;
+          }
+
+          static void zn_stop(struct cpufreq_policy *p)
+          {
+          	struct zn_policy *z = p->governor_data;
+
+          	cancel_delayed_work_sync(&z->work);
+          }
+
+          static void zn_limits(struct cpufreq_policy *p)
+          {
+          	struct zn_policy *z = p->governor_data;
+
+          	mutex_lock(&z->lock);
+          	__cpufreq_driver_target(p, clamp(p->cur, p->min, p->max),
+          				CPUFREQ_RELATION_L);
+          	mutex_unlock(&z->lock);
+          }
+
+          static struct cpufreq_governor zenith_gov = {
+          	.name = "zenith",
+          	.owner = THIS_MODULE,
+          	.init = zn_init,
+          	.exit = zn_exit,
+          	.start = zn_start,
+          	.stop = zn_stop,
+          	.limits = zn_limits,
+          };
+
+          cpufreq_governor_init(zenith_gov);
+          MODULE_LICENSE("GPL");
+          ZEN_EOF
+          echo 'obj-y += cpufreq_zenith.o' >> drivers/cpufreq/Makefile
+
       - name: Clean dirty flag
         working-directory: kernel_workspace
         run: |
@@ -858,6 +999,12 @@ jobs:
               echo "::error::I/O scheduler still enabled"; FAIL=1
             fi
           fi
+          if [ -f common/net/ipv4/tcp_bbr3.c ]; then
+            grep -q '^CONFIG_DEFAULT_TCP_CONG="bbr3"$' "$CFG" || { echo "::error::BBRv3 is not the default"; FAIL=1; }
+          else
+            echo "::warning::BBRv3 was rolled back - this build uses BBR v1"
+          fi
+          [ -n "$(find out -name cpufreq_zenith.o)" ] || { echo "::error::zenith not built"; FAIL=1; }
           [ -n "$(find out -name tboost.o)" ] || { echo "::error::tboost.o not built"; FAIL=1; }
           exit $FAIL
 
@@ -886,6 +1033,57 @@ jobs:
           until [ "$(getprop sys.boot_completed)" = "1" ]; do sleep 5; done
           sleep 30
 
+          ML=/data/local/tmp/memtune.log
+          : > $ML
+
+          Z=/dev/block/zram0
+          S=/sys/block/zram0
+          # zram: size = aadhi RAM, algorithm lz4 (CPU par halka)
+          if [ -e $Z ] && grep -q lz4 $S/comp_algorithm; then
+            kb=$(awk '/MemTotal/{print $2}' /proc/meminfo)
+            old_size=$(cat $S/disksize)
+            old_alg=$(sed 's/.*\[\(.*\)\].*/\1/' $S/comp_algorithm)
+            if swapoff $Z 2>>$ML; then
+              echo 1 > $S/reset
+              echo lz4 > $S/comp_algorithm
+              echo "$((kb / 2))K" > $S/disksize
+              if ! { mkswap $Z >/dev/null 2>>$ML && swapon $Z 2>>$ML; }; then
+                # fail ho to purani setting wapas
+                echo 1 > $S/reset
+                echo "$old_alg" > $S/comp_algorithm
+                echo "$old_size" > $S/disksize
+                mkswap $Z >/dev/null && swapon $Z
+                echo "zram restore kiya" >> $ML
+              fi
+            else
+              echo "zram nahi badla" >> $ML
+            fi
+          fi
+
+          echo 100 > /proc/sys/vm/swappiness
+          echo 0 > /proc/sys/vm/page-cluster
+          for f in /sys/block/sd[a-c]/queue/read_ahead_kb; do echo 512 > "$f"; done
+          # write helper
+          w() { [ -w "$1" ] && echo "$2" > "$1" 2>/dev/null; }
+
+          # block I/O aur debug overhead kam
+          for q in /sys/block/sd[a-c]/queue; do
+            w $q/iostats 0
+            w $q/add_random 0
+          done
+
+          # f2fs: checkpoint thora kam baar
+          for d in /sys/fs/f2fs/*; do w $d/cp_interval 120; done
+
+          cat /proc/swaps >> $ML
+          echo done >> $ML
+
+
+          # zenith default (band karne ke liye: touch /data/local/tmp/no_zenith)
+          if [ ! -f /data/local/tmp/no_zenith ]; then
+            for g in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor; do echo zenith > $g; done
+          fi
+
           # schedutil ki stock values yaad rakho
           STOCK=""
           for f in /sys/devices/system/cpu/cpufreq/policy*/schedutil/rate_limit_us; do
@@ -898,15 +1096,23 @@ jobs:
             if [ "$1" = game ]; then
               [ -f $U ] && { USTOCK=$(cat $U); echo 20 > $U; }
               cmd game mode performance "$pkg" >/dev/null 2>&1
+            echo 1 > /proc/game_mode 2>/dev/null
               cmd wifi force-low-latency-mode enabled >/dev/null 2>&1
             else
               [ -n "$USTOCK" ] && echo "$USTOCK" > $U
               cmd wifi force-low-latency-mode disabled >/dev/null 2>&1
+            echo 0 > /proc/game_mode 2>/dev/null
             fi
           }
-          echo 0 > /proc/sys/net/ipv4/tcp_slow_start_after_idle 2>/dev/null
           
           apply() {
+            zp=/sys/module/cpufreq_zenith/parameters
+            if [ "$1" = game ]; then up=65; sm=10; dn=6; else up=80; sm=20; dn=3; fi
+            echo $up > $zp/up_load; echo $sm > $zp/sample_ms; echo $dn > $zp/down_samples
+            # ROM ne governor badla ho to wapas zenith
+            if [ ! -f /data/local/tmp/no_zenith ]; then
+              for g in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor; do echo zenith > $g; done
+            fi
             extras "$1"
             if [ "$1" = game ]; then pct=70; ms=150; else pct=40; ms=60; fi
             [ -d $T ] && { echo $pct > $T/boost_pct; echo $ms > $T/boost_ms; }
