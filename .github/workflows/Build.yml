@@ -457,7 +457,7 @@ jobs:
           if ! grep -qF 'int proc_dou8vec_minmax(' ./include/linux/sysctl.h; then
             for p in sysctl_add_proc_dou8vec_minmax.patch sysctl_fix_data-races_in_proc_dou8vec_minmax.patch; do
               PF="/tmp/wildpatches/common/bbrv3/$p"
-              [ -f "$PF" ] && { patch -p1 < "$PF" || echo "::warning::$p did not apply cleanly"; }
+              if [ -f "$PF" ]; then patch -p1 < "$PF" || echo "::warning::$p did not apply cleanly"; fi
             done
           fi
 
