@@ -632,6 +632,17 @@ jobs:
             echo "CONFIG_TMPFS_XATTR=y"
           } >> gki_defconfig
 
+      - name: Apply ptrace and unicode fix patches
+        working-directory: kernel_workspace/common
+        run: |
+          set -euo pipefail
+          BASE=https://raw.githubusercontent.com/WildKernels/kernel_patches/9200df190a872d735d2c8ea41c691926bb094539
+          for p in gki_ptrace.patch common/unicode_bypass_fix_6.1-.patch; do
+            f="/tmp/$(basename "$p")"
+            curl -fsSL --retry 3 -o "$f" "$BASE/$p"
+            patch -p1 -F3 --forward < "$f" || { echo "::error::$p failed"; exit 1; }
+          done
+
       - name: Add touch boost and gaming tweak
         working-directory: kernel_workspace/common
         run: |
