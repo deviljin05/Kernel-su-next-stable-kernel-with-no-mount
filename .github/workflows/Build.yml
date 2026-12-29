@@ -21,27 +21,34 @@ on:
         default: "gki-custom"
       enable_bbg:
         description: "Enable Baseband Guard (BBG)"
-        required: true
-        default: "false"
+        type: boolean
+        default: false
       enable_nomount:
-        description: "Built-in NoMount (CONFIG_NOMOUNT=y) from maxsteeel/nomount"
-        required: true
-        default: "true"
+        description: "Built-in NoMount (CONFIG_NOMOUNT=y)"
+        type: boolean
+        default: true
       nomount_branch:
         description: "maxsteeel/nomount branch for kernel/setup.sh"
         required: false
         default: "dev"
+      enable_perf:
+        description: "WildKernels performance patches (turn off if bootloop)"
+        type: boolean
+        default: true
       enable_hz300:
         description: "Kernel timer 300Hz (false = stock 250Hz)"
-        required: true
-        default: "true"
+        type: boolean
+        default: true
       disable_io_sched:
         description: "Remove mq-deadline/kyber/BFQ (I/O scheduler = none)"
-        required: true
-        default: "true"
+        type: boolean
+        default: true
 
 env:
   VERSION: android12-5.10
+  # Tested commits; put "main" to follow upstream
+  WILD_PATCHES_REF: 68c7cbdc396edf237dd27fbda653236846e931c5
+  WILD_GKI_REF: cf92b9f129306fd4e61ad4a0fd108db12876e586
 
 concurrency:
   group: kernel-build-${{ github.ref }}
@@ -52,30 +59,44 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 180
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v6
-
       - name: Free up disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
           sudo apt-get clean
           df -h /
 
-      - name: Install dependencies
+      - name: Install dependencies and repo tool
         run: |
           sudo apt-get update
-          sudo apt-get install -y git curl wget bc bison flex libssl-dev \
-            build-essential python3 python3-pip libncurses-dev libelf-dev \
-            zip unzip device-tree-compiler
-
-      - name: Install repo tool
-        run: |
+          sudo apt-get install -y git curl wget bc bison flex libssl-dev ccache \
+            build-essential python3 libncurses-dev libelf-dev zip unzip device-tree-compiler
           mkdir -p ~/bin
           curl -fsSL --retry 5 https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
           chmod a+x ~/bin/repo
           echo "$HOME/bin" >> "$GITHUB_PATH"
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ env.VERSION }}-${{ github.run_id }}
+          restore-keys: ccache-${{ env.VERSION }}-
+
+      - name: Fetch WildKernels repos
+        run: |
+          set -euo pipefail
+          fetch() {
+            git init -q "$1"
+            git -C "$1" fetch -q --depth=1 "https://github.com/WildKernels/$2.git" "$3"
+            git -C "$1" checkout -q FETCH_HEAD
+          }
+          fetch kp kernel_patches "$WILD_PATCHES_REF"
+          fetch wk GKI_KernelSU_SUSFS "$WILD_GKI_REF"
+          echo "KP=$GITHUB_WORKSPACE/kp/common" >> "$GITHUB_ENV"
+          echo "KPROOT=$GITHUB_WORKSPACE/kp" >> "$GITHUB_ENV"
+          echo "WK=$GITHUB_WORKSPACE/wk/.github" >> "$GITHUB_ENV"
 
       - name: Sync GKI kernel source
         run: |
@@ -84,7 +105,7 @@ jobs:
           repo init -u https://android.googlesource.com/kernel/manifest \
             -b common-${{ env.VERSION }}-${{ github.event.inputs.os_patch_level }} --depth=1
           for i in 1 2 3; do
-            repo sync -c --current-branch --no-clone-bundle --no-tags -j"$(nproc)" && exit 0
+            repo sync -c --no-clone-bundle --no-tags --optimized-fetch -j"$(nproc)" && exit 0
             echo "::warning::repo sync attempt $i failed, retrying"
             sleep 30
           done
@@ -109,200 +130,46 @@ jobs:
           echo "SUSFS_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           echo "SUSFS commit in use: $(git rev-parse HEAD) — $(git log -1 --format=%s)"
 
-      - name: Set KernelSU-Next, SUSFS, Ptrace, eBPF & Unicode Configs
-        run: |
-          cd kernel_workspace/common/arch/arm64/configs
-          {
-            echo "CONFIG_KSU=y"
-            echo "CONFIG_KPROBES=y"
-            echo "CONFIG_HAVE_KPROBES=y"
-            echo "CONFIG_KPROBE_EVENTS=y"
-            echo "CONFIG_KSU_SUSFS=y"
-            echo "CONFIG_KSU_SUSFS_SUS_PATH=y"
-            echo "CONFIG_KSU_SUSFS_SUS_MOUNT=y"
-            echo "CONFIG_KSU_SUSFS_SUS_KSTAT=y"
-            echo "CONFIG_KSU_SUSFS_SPOOF_UNAME=y"
-            echo "CONFIG_KSU_SUSFS_ENABLE_LOG=y"
-            echo "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y"
-            echo "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y"
-            echo "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y"
-            echo "CONFIG_KSU_SUSFS_SUS_MAP=y"
-
-            echo "CONFIG_HAVE_ARCH_PTRACE=y"
-            echo "CONFIG_PTRACE=y"
-
-            echo "CONFIG_BPF=y"
-            echo "CONFIG_BPF_SYSCALL=y"
-            echo "CONFIG_BPF_JIT=y"
-            echo "CONFIG_BPF_JIT_ALWAYS_ON=y"
-            echo "CONFIG_NET_CLS_ACT=y"
-            echo "CONFIG_NET_ACT_BPF=y"
-            echo "CONFIG_NET_CLS_BPF=y"
-            echo "CONFIG_CGROUP_BPF=y"
-            echo "CONFIG_BPF_EVENTS=y"
-            echo "CONFIG_BPF_STREAM_PARSER=y"
-            echo "CONFIG_LWTUNNEL_BPF=y"
-
-            echo "CONFIG_UNICODE=y"
-            echo "CONFIG_NLS_UTF8=y"
-            echo "CONFIG_NLS_CODEPAGE_437=y"
-            echo "CONFIG_NLS_ISO8859_1=y"
-          } >> gki_defconfig
-
-      - name: Copy SUSFS kernel patches
-        run: |
-          cd kernel_workspace/common
-          cp ../susfs4ksu/kernel_patches/fs/* ./fs/
-          cp ../susfs4ksu/kernel_patches/include/linux/* ./include/linux/
-          cp ../susfs4ksu/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch ./
-
-      - name: Apply android12-5.10 pre-patch compatibility fixes
+      - name: Apply SUSFS
         working-directory: kernel_workspace/common
         run: |
           set -euo pipefail
-          if [ "${SUBLEVEL}" -le "43" ]; then
+          SP=../susfs4ksu/kernel_patches
+          P=50_add_susfs_in_gki-android12-5.10.patch
+          cp $SP/fs/* fs/
+          cp $SP/include/linux/* include/linux/
+          cp $SP/$P .
+
+          # WildKernels compatibility helpers
+          python3 "$WK/scripts/susfs_guard_priority_helpers.py" fs/susfs.c
+          grep -q 'i_user_ns' include/linux/fs.h || python3 "$WK/scripts/susfs_idmap_compat.py" fs/susfs.c
+          if [ "$SUBLEVEL" -le 43 ]; then
             perl -i -pe 's/(int|size_t)\s+this_len\s*=\s*min_t\s*\(\s*\1\s*,/size_t this_len = min_t(size_t,/' fs/proc/base.c
           fi
-          if [ "${SUBLEVEL}" -le "117" ]; then
-            sed -i '/^[[:space:]]*\/\*$/,/^[[:space:]]*u32 mask = mark->mask & IN_ALL_EVENTS;$/d' fs/notify/fdinfo.c
-            perl -i -pe 's/\bmask,\s*mark->ignored_mask/inotify_mark_user_mask(mark)/g' fs/notify/fdinfo.c
-            perl -i -pe 's/ignored_mask:%x/ignored_mask:0/g' fs/notify/fdinfo.c
+          if [ "$SUBLEVEL" -le 117 ]; then
+            python3 "$WK/scripts/susfs_fake_fdinfo.py" fs/notify/fdinfo.c
+          fi
+          python3 "$WK/scripts/susfs_restore_context.py" "$P" "$PWD"
+
+          patch -p1 --fuzz=3 --no-backup-if-mismatch < "$P" || true
+
+          # LTS vfs_statx() reject: dedicated WildKernels patch
+          if [ -f fs/stat.c.rej ] && grep -q '^+orig_flow:' fs/stat.c.rej; then
+            patch -p1 --no-backup-if-mismatch < "$WK/actions/susfs-patches/stat_vfs_statx_lts.patch"
+            rm -f fs/stat.c.rej
           fi
 
-      - name: Apply SUSFS kernel patch
-        working-directory: kernel_workspace/common
-        run: |
-          set -uo pipefail
-          patch -p1 --fuzz=3 --no-backup-if-mismatch < 50_add_susfs_in_gki-android12-5.10.patch || true
-
-          REJS=$(find . -name "*.rej")
-          if [ -z "$REJS" ]; then
-            echo "[ok] patch applied cleanly"
-            exit 0
-          fi
-
-          echo "===== rejects found, trying auto-fix ====="
-          for r in $REJS; do echo "--- $r ---"; cat "$r"; done
-
-          python3 - <<'PYEOF'
-          import pathlib, sys
-
-          def norm(s):
-              return " ".join(s.split())
-
-          def find_block(lines, block):
-              n = len(block)
-              if n == 0:
-                  return []
-              nb = [norm(x) for x in block]
-              hits = []
-              for i in range(len(lines) - n + 1):
-                  if [norm(x) for x in lines[i:i+n]] == nb:
-                      hits.append(i)
-              return hits
-
-          def apply_hunk(lines, hunk):
-              old = [t for tag, t in hunk if tag in " -"]
-              new = [t for tag, t in hunk if tag in " +"]
-              # 1) full match (context + removed lines)
-              h = find_block(lines, old)
-              if len(h) == 1:
-                  i = h[0]
-                  return lines[:i] + new + lines[i+len(old):]
-              # 2) match only the removed lines
-              rem = [t for tag, t in hunk if tag == "-"]
-              adds = [t for tag, t in hunk if tag == "+"]
-              if rem:
-                  h = find_block(lines, rem)
-                  if len(h) == 1:
-                      i = h[0]
-                      return lines[:i] + adds + lines[i+len(rem):]
-                  return None
-              # 3) pure addition: anchor on surrounding context
-              first = next((k for k, (tag, _) in enumerate(hunk) if tag == "+"), None)
-              if first is None:
-                  return None
-              before = [t for tag, t in hunk[:first] if tag == " "]
-              last_add = max(k for k, (tag, _) in enumerate(hunk) if tag == "+")
-              after = [t for tag, t in hunk[last_add+1:] if tag == " "]
-              for blen in range(len(before), 0, -1):
-                  h = find_block(lines, before[-blen:])
-                  if len(h) == 1:
-                      i = h[0] + blen
-                      return lines[:i] + adds + lines[i:]
-              for alen in range(len(after), 0, -1):
-                  h = find_block(lines, after[:alen])
-                  if len(h) == 1:
-                      i = h[0]
-                      return lines[:i] + adds + lines[i:]
-              return None
-
-          all_ok = True
-          for rej in sorted(pathlib.Path(".").rglob("*.rej")):
-              target = pathlib.Path(str(rej)[:-4])
-              if not target.exists():
-                  print(f"[err] {target} missing")
-                  all_ok = False
-                  continue
-              lines = target.read_text().split("\n")
-              hunks, cur = [], None
-              for l in rej.read_text().split("\n"):
-                  if l.startswith("@@"):
-                      cur = []
-                      hunks.append(cur)
-                      continue
-                  if cur is None or l.startswith("\\"):
-                      continue
-                  if l[:1] in (" ", "+", "-"):
-                      cur.append((l[0], l[1:]))
-              file_ok = True
-              for n, hk in enumerate(hunks, 1):
-                  res = apply_hunk(lines, hk)
-                  if res is None:
-                      print(f"[err] {target}: hunk {n} could not be auto-applied")
-                      file_ok = False
-                  else:
-                      lines = res
-                      print(f"[ok] {target}: hunk {n} applied manually")
-              if file_ok:
-                  target.write_text("\n".join(lines))
-                  rej.unlink()
-              else:
-                  all_ok = False
-          sys.exit(0 if all_ok else 1)
-          PYEOF
-          RC=$?
-          if [ $RC -ne 0 ]; then
-            echo "::error::SUSFS patch rejects could not be auto-fixed"
+          REJS="$(find . -name '*.rej')"
+          if [ -n "$REJS" ]; then
+            for r in $REJS; do echo "--- $r"; cat "$r"; done
+            echo "::error::unhandled SUSFS rejects"
             exit 1
           fi
-          find . -name "*.orig" -delete
 
-      - name: Fix SUSFS set_nameidata argument mismatch
-        working-directory: kernel_workspace/common
-        run: |
-          set -euo pipefail
+          if grep -q 'VMA_PAD_START(' fs/proc/task_mmu.c && ! grep -qE '#include <linux/pgsize_migration(_inline)?\.h>|define VMA_PAD_START' fs/proc/task_mmu.c; then
+            sed -i '1a #ifndef VMA_PAD_START\n#define VMA_PAD_START(vma) ((vma)->vm_end)\n#endif' fs/proc/task_mmu.c
+          fi
           sed -i 's/set_nameidata(nd, old_dfd, fake_filename, NULL);/set_nameidata(nd, old_dfd, fake_filename);/g' fs/namei.c
-
-      - name: Revert android12-5.10 pre-patch compatibility fixes
-        working-directory: kernel_workspace/common
-        run: |
-          set -euo pipefail
-          if [ "${SUBLEVEL}" -le "43" ]; then
-            sed -i 's/^size_t this_len = min_t(size_t, count, PAGE_SIZE);$/int this_len = min_t(int, count, PAGE_SIZE);/' fs/proc/base.c
-          fi
-          if [ "${SUBLEVEL}" -le "117" ]; then
-            perl -i -pe 's/^(\s+if \(inode\) \{)/$1\n\t\t\/\*\n\t\t * IN_ALL_EVENTS represents all of the mask bits\n\t\t * that we expose to userspace.  There is at\n\t\t * least one bit (FS_EVENT_ON_CHILD) which is\n\t\t * used only internally to the kernel.\n\t\t *\/\n\t\tu32 mask = mark->mask & IN_ALL_EVENTS;/m' fs/notify/fdinfo.c
-            perl -i -pe 's/\binotify_mark_user_mask\(mark\)/mask, mark->ignored_mask/g' fs/notify/fdinfo.c
-            perl -i -pe 's/ignored_mask:0/ignored_mask:%x/g' fs/notify/fdinfo.c
-          fi
-
-      - name: Apply SUSFS show_pad fix
-        working-directory: kernel_workspace/common
-        run: |
-          if [ "${SUBLEVEL}" -le "209" ]; then
-            sed -i -e 's/goto show_pad;/return 0;/' ./fs/proc/task_mmu.c
-          fi
 
       - name: Setup KernelSU-Next
         working-directory: kernel_workspace/common
@@ -345,7 +212,6 @@ jobs:
                                                      u16 tclass, u32 permissions, const char *reason) = NULL;
            static void (*context_struct_compute_av_fn)(struct policydb *policydb, struct context *scontext,
           STATIC_PATCH_EOF
-          # dry-run first so a mismatch never leaves a half-patched file
           if patch -p1 --forward --dry-run < static.patch >/dev/null; then
             patch -p1 --forward < static.patch
           else
@@ -396,7 +262,6 @@ jobs:
           print(f"[ok] removed {removed} old sus_path_uid_filter case(s)")
           PYEOF
 
-          echo "===== susfs symbols used by KSU-Next but missing in SUSFS ====="
           for s in $(grep -rhoE '\b(susfs_[a-z0-9_]+|CMD_SUSFS_[A-Z0-9_]+)' KernelSU-Next/kernel | sort -u); do
             grep -rqsw "$s" include/ fs/susfs.c || echo "MISSING: $s"
           done
@@ -409,7 +274,6 @@ jobs:
         run: |
           set -euo pipefail
           NM_BRANCH="${NM_BRANCH:-dev}"
-
           curl -fsSL --retry 3 "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/${NM_BRANCH}/kernel/setup.sh" | bash -s "${NM_BRANCH}" \
             || echo "::warning::NoMount setup.sh failed — trying manual integration"
 
@@ -426,8 +290,6 @@ jobs:
           [ -f fs/nomount/Kconfig ] || { echo "::error::fs/nomount/Kconfig missing"; exit 1; }
           grep -q 'nomount' fs/Makefile || { echo "::error::fs/Makefile not wired for nomount"; exit 1; }
           grep -q 'nomount' fs/Kconfig || { echo "::error::fs/Kconfig does not source nomount"; exit 1; }
-          echo "CONFIG_NOMOUNT=y" >> arch/arm64/configs/gki_defconfig
-          echo "NoMount integrated: $(ls fs/nomount | wc -l) files (branch ${NM_BRANCH})"
 
       - name: Install Baseband Guard (BBG)
         if: ${{ github.event.inputs.enable_bbg == 'true' }}
@@ -437,165 +299,46 @@ jobs:
           wget --tries=3 -O- https://github.com/vc-teahouse/Baseband-guard/raw/main/setup.sh | bash
           sed -i '/^config LSM$/,/^[[:space:]]*help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' common/security/Kconfig
           grep -q "baseband_guard" common/security/Kconfig || { echo "::error::baseband_guard not registered in Kconfig"; exit 1; }
-          echo "CONFIG_BBG=y" >> common/arch/arm64/configs/gki_defconfig
 
       - name: Apply BBRv3 backport
         working-directory: kernel_workspace/common
         run: |
           set -euo pipefail
-          git clone --depth=1 https://github.com/WildKernels/kernel_patches.git /tmp/wildpatches
-          BBRV3_PATCH="/tmp/wildpatches/common/bbrv3/0001-net-tcp-backport-BBRv3-to-android12-5.10.patch"
-          if [ -f "$BBRV3_PATCH" ]; then
-            patch -p1 < "$BBRV3_PATCH" || {
-              echo "::warning::BBRv3 patch had rejects — check .rej files below";
-              find . -name "*.rej";
-            }
+          BASE="$KP/bbrv3/0001-net-tcp-backport-BBRv3-to-android12-5.10"
+          if [ "${{ github.event.inputs.os_patch_level }}" = "lts" ]; then
+            CANDIDATES="$BASE-lts.patch $BASE.patch"
           else
-            echo "::warning::BBRv3 patch not found — skipping."
+            CANDIDATES="$BASE.patch $BASE-lts.patch"
           fi
-
-          if ! grep -qF 'int proc_dou8vec_minmax(' ./include/linux/sysctl.h; then
+          APPLIED=0
+          for f in $CANDIDATES; do
+            if patch -p1 -F3 --forward --dry-run < "$f" >/dev/null; then
+              patch -p1 -F3 --forward --no-backup-if-mismatch < "$f"
+              APPLIED=1
+              break
+            fi
+          done
+          if [ "$APPLIED" = 0 ]; then
+            echo "::warning::BBRv3 does not apply to this source - using BBR v1"
+          elif ! grep -qF 'int proc_dou8vec_minmax(' include/linux/sysctl.h; then
             for p in sysctl_add_proc_dou8vec_minmax.patch sysctl_fix_data-races_in_proc_dou8vec_minmax.patch; do
-              PF="/tmp/wildpatches/common/bbrv3/$p"
-              if [ -f "$PF" ]; then patch -p1 < "$PF" || echo "::warning::$p did not apply cleanly"; fi
+              patch -p1 --forward < "$KP/bbrv3/$p"
             done
           fi
-
-      - name: Fix BBRv3 rejected sysctl hunk (auto-rollback to BBR v1 if unfixable)
-        working-directory: kernel_workspace/common
-        run: |
-          set -uo pipefail
-          F=net/ipv4/sysctl_net_ipv4.c
-          BBRV3_PATCH="/tmp/wildpatches/common/bbrv3/0001-net-tcp-backport-BBRv3-to-android12-5.10.patch"
-
-          echo "===== .rej files ====="
-          find . -name "*.rej" -exec sh -c 'echo "--- $1 ---"; cat "$1"' _ {} \;
-
-          rollback() {
-            echo "::warning::BBRv3 could not be fully applied — rolling back to BBR v1"
-            if [ -f "$BBRV3_PATCH" ]; then
-              for f in $(grep '^+++ ' "$BBRV3_PATCH" | sed -E 's/^\+\+\+ [ab]\///; s/[[:space:]].*$//' | grep -v '^/dev/null'); do
-                if git ls-files --error-unmatch "$f" >/dev/null 2>&1; then
-                  git checkout -- "$f"
-                else
-                  rm -f "$f"
-                fi
-                rm -f "$f.rej" "$f.orig"
-              done
-            fi
-          }
-
-          if [ -f "$F.rej" ]; then
-            cp "$F.rej" /tmp/sysctl_first.rej
-            if patch -F3 -r /tmp/sysctl_second.rej "$F" < /tmp/sysctl_first.rej; then
-              echo "[ok] failed hunk applied with fuzz"
-            else
-              echo "[info] fuzz failed — inserting manually"
-          python3 - <<'PYEOF'
-          import pathlib
-          rej = pathlib.Path("/tmp/sysctl_first.rej").read_text().splitlines()
-          p = pathlib.Path("net/ipv4/sysctl_net_ipv4.c")
-          t = p.read_text()
-          adds, in_hunk = [], False
-          for l in rej:
-              if l.startswith("@@"):
-                  in_hunk = True
-                  continue
-              if in_hunk and l.startswith("+") and not l.startswith("+++"):
-                  adds.append(l[1:])
-          if not adds:
-              print("[warn] no added lines found in .rej")
-              raise SystemExit(0)
-          idx = t.find("/* Update system visible IP port range */")
-          if idx < 0:
-              idx = t.find("static void set_local_port_range")
-          if idx < 0:
-              print("[warn] insertion anchor not found")
-              raise SystemExit(1)
-          p.write_text(t[:idx] + "\n".join(adds) + "\n\n" + t[idx:])
-          print(f"[ok] inserted {len(adds)} lines")
-          PYEOF
-            fi
-            rm -f "$F.rej" "$F.orig"
-          fi
-
-          FIXED=1
-          if [ -f "$F" ]; then
-          python3 - <<'PYEOF2' || FIXED=0
-          import re, pathlib
-          p = pathlib.Path("net/ipv4/sysctl_net_ipv4.c")
-          t = p.read_text()
-          if "plb_net_ops" in t and not re.search(r'^(static\s+)?struct\s+pernet_operations\s+plb_net_ops', t, re.M):
-              print("[error] plb_net_ops is used but never defined")
-              raise SystemExit(1)
-          need = {
-              "tcp_plb_max_rounds": "static int tcp_plb_max_rounds = 31;",
-              "tcp_plb_max_cong_thresh": "static int tcp_plb_max_cong_thresh = 256;",
-              "three": "static int three __maybe_unused = 3;",
-          }
-          add = []
-          for name, decl in need.items():
-              used = re.search(r'&%s\b' % name, t)
-              declared = re.search(r'^static\s[^;(\n]*\b%s\b' % name, t, re.M)
-              if used and not declared:
-                  add.append(decl)
-          if add:
-              idx = t.find("/* Update system visible IP port range */")
-              if idx < 0:
-                  idx = t.find("static void set_local_port_range")
-              p.write_text(t[:idx] + "\n".join(add) + "\n\n" + t[idx:])
-              print("[ok] added missing declarations:", add)
-          else:
-              print("[info] no missing declarations")
-          PYEOF2
-          fi
-
-          if [ "$FIXED" -ne 1 ]; then
-            rollback
-          fi
-          exit 0
-
-      - name: Set networking / TCP congestion configs
-        run: |
-          cd kernel_workspace/common/arch/arm64/configs
-          {
-            echo "CONFIG_TCP_CONG_ADVANCED=y"
-            echo "CONFIG_TCP_CONG_BBR=y"
-            echo "CONFIG_TCP_CONG_CUBIC=y"
-            echo "CONFIG_TCP_CONG_BIC=y"
-            echo "CONFIG_TCP_CONG_WESTWOOD=y"
-            echo "CONFIG_TCP_CONG_HTCP=y"
-            if [ -f "$GITHUB_WORKSPACE/kernel_workspace/common/net/ipv4/tcp_bbr3.c" ]; then
-              echo "CONFIG_TCP_CONG_BBR3=y"
-              echo "CONFIG_DEFAULT_BBR3=y"
-            else
-              echo "CONFIG_DEFAULT_BBR=y"
-            fi
-            echo "CONFIG_NET_SCH_FQ=y"
-            echo "CONFIG_NET_SCH_FQ_CODEL=y"
-            echo "CONFIG_NET_SCH_CAKE=y"
-          } >> gki_defconfig
 
       - name: Apply NTSync patches
         working-directory: kernel_workspace/common
         run: |
           set -euo pipefail
-          WK=https://raw.githubusercontent.com/WildKernels
-          if [ "${SUBLEVEL}" -le "208" ]; then
-            curl -fLSs --retry 3 -o /tmp/lockdep.patch $WK/GKI_KernelSU_SUSFS/main/.github/actions/ntsync/patches/0003-lockdep-assert-none-held.patch
-            if patch -p1 -N --dry-run < /tmp/lockdep.patch >/dev/null; then
-              patch -p1 -N < /tmp/lockdep.patch
-            else
-              echo "::warning::lockdep fix skipped (may already be present)"
-            fi
-          fi
-          for p in ntsync_compat_android12-5.10.patch ntsync_base.patch; do
-            curl -fLSs --retry 3 -o "/tmp/$p" "$WK/kernel_patches/main/common/ntsync/$p"
-            patch -p1 --forward < "/tmp/$p" || { echo "::error::$p failed — refusing to build a half-patched kernel"; exit 1; }
-          done
-          echo "CONFIG_NTSYNC=y" >> arch/arm64/configs/gki_defconfig
+          LD="$WK/actions/ntsync/patches"
+          # lockdep prerequisites (skip if already present)
+          opt() { if patch -p1 -N --dry-run < "$1" >/dev/null; then patch -p1 -N < "$1"; else echo "::warning::skipped $(basename "$1")"; fi; }
+          if [ "$SUBLEVEL" -le 66 ]; then opt "$LD/0001-lockdep-detect-recursive-read.patch"; fi
+          if [ "$SUBLEVEL" -le 209 ]; then opt "$LD/0002-lockdep-assert-none-held.patch"; fi
+          patch -p1 --forward < "$KP/ntsync/ntsync_compat_android12-5.10.patch"
+          patch -p1 --forward < "$KP/ntsync/ntsync_base.patch"
 
-      - name: Apply Droidspaces kABI-safe patches
+      - name: Apply Droidspaces patches
         working-directory: kernel_workspace/common
         run: |
           set -euo pipefail
@@ -604,46 +347,37 @@ jobs:
             curl -fsSL --retry 3 -o "/tmp/$p" "$BASE/$p"
             patch -p1 --forward < "/tmp/$p" || { echo "::error::$p failed — SYSVIPC without it can bootloop"; exit 1; }
           done
+          # keep stock anonymous device numbering
+          patch -p1 --forward < "$KP/droidspaces/fix_anon_dev_order_5.10.patch"
+          sed -i 's/FS_USERNS_MOUNT | FS_ANON_DEV_HIGH,/FS_USERNS_MOUNT,/' ipc/mqueue.c
+          sed -i '/^\t\.fs_flags = FS_ANON_DEV_HIGH,$/d' drivers/base/devtmpfs.c
 
-      - name: Set Droidspaces configs
-        run: |
-          cd kernel_workspace/common/arch/arm64/configs
-          {
-            echo "CONFIG_SYSVIPC=y"
-            echo "CONFIG_SYSVIPC_SYSCTL=y"
-            echo "CONFIG_POSIX_MQUEUE=y"
-            echo "CONFIG_POSIX_MQUEUE_SYSCTL=y"
-            echo "CONFIG_IPC_NS=y"
-            echo "CONFIG_NAMESPACES=y"
-            echo "CONFIG_NET_NS=y"
-            echo "CONFIG_CGROUPS=y"
-            echo "CONFIG_PID_NS=y"
-            echo "CONFIG_USER_NS=y"
-            echo "CONFIG_DEVTMPFS=y"
-            echo "CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y"
-            echo "CONFIG_NETFILTER_XT_TARGET_REJECT=y"
-            echo "CONFIG_NETFILTER_XT_TARGET_LOG=y"
-            echo "CONFIG_NETFILTER_XT_MATCH_RECENT=y"
-            echo "CONFIG_IP_SET=y"
-            echo "CONFIG_IP_SET_HASH_IP=y"
-            echo "CONFIG_IP_SET_HASH_NET=y"
-            echo "CONFIG_NETFILTER_XT_SET=y"
-            echo "CONFIG_TMPFS_POSIX_ACL=y"
-            echo "CONFIG_TMPFS_XATTR=y"
-          } >> gki_defconfig
-
-      - name: Apply ptrace and unicode fix patches
+      - name: Apply ptrace, unicode and EROFS fixes
         working-directory: kernel_workspace/common
         run: |
           set -euo pipefail
-          BASE=https://raw.githubusercontent.com/WildKernels/kernel_patches/9200df190a872d735d2c8ea41c691926bb094539
-          for p in gki_ptrace.patch common/unicode_bypass_fix_6.1-.patch; do
-            f="/tmp/$(basename "$p")"
-            curl -fsSL --retry 3 -o "$f" "$BASE/$p"
-            patch -p1 -F3 --forward < "$f" || { echo "::error::$p failed"; exit 1; }
+          patch -p1 -F3 --forward < "$KPROOT/gki_ptrace.patch"
+          patch -p1 -F3 --forward < "$KP/unicode_bypass_fix_6.1-.patch"
+          python3 "$WK/scripts/patch-erofs-lz4-margin.py" .
+
+      - name: Apply WildKernels performance patches
+        if: ${{ github.event.inputs.enable_perf == 'true' }}
+        working-directory: kernel_workspace/common
+        run: |
+          set -euo pipefail
+          sed -i '/^void pm_system_wakeup(void)/,/^}/{/suspend_abort_fs_sync();/d}' drivers/base/power/wakeup.c
+          # optimise_memcmp is left out: WildKernels only applies it above 5.10
+          for p in optimized_mem_operations file_struct_8bytes_align reduce_cache_pressure \
+            mem_opt_prefetch minimise_wakeup_time int_sqrt reduce_gc_thread_sleep_time \
+            add_timeout_wakelocks_globally f2fs_reduce_congestion reduce_freeze_timeout \
+            clear_page_16bytes_align avoid_extra_s2idle_wake_attempts disable_cache_hot_buddy \
+            f2fs_enlarge_min_fsync_blocks increase_ext4_default_commit_age increase_sk_mem_packets \
+            reduce_pci_pme_wakeups silence_irq_cpu_logspam silence_system_logspam; do
+            echo "== $p"
+            patch -p1 -F3 --forward --no-backup-if-mismatch < "$KP/$p.patch"
           done
 
-      - name: Add touch boost and gaming tweak
+      - name: Add touch boost
         working-directory: kernel_workspace/common
         run: |
           set -euo pipefail
@@ -763,23 +497,6 @@ jobs:
           MODULE_LICENSE("GPL");
           TBOOST_EOF
           grep -q 'tboost.o' drivers/input/Makefile || echo 'obj-y += tboost.o' >> drivers/input/Makefile
-          echo "# CONFIG_WQ_POWER_EFFICIENT_DEFAULT is not set" >> arch/arm64/configs/gki_defconfig
-
-      - name: Set governor, timer and I/O configs
-        working-directory: kernel_workspace/common/arch/arm64/configs
-        run: |
-          set -euo pipefail
-          echo "CONFIG_CPU_FREQ_GOV_SCHEDUTIL=y" >> gki_defconfig
-          echo "CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y" >> gki_defconfig
-          if [ "${{ github.event.inputs.enable_hz300 }}" = "true" ]; then
-            echo "# CONFIG_HZ_250 is not set" >> gki_defconfig
-            echo "CONFIG_HZ_300=y" >> gki_defconfig
-          fi
-          if [ "${{ github.event.inputs.disable_io_sched }}" = "true" ]; then
-            for c in MQ_IOSCHED_DEADLINE MQ_IOSCHED_KYBER IOSCHED_BFQ; do
-              echo "# CONFIG_${c} is not set" >> gki_defconfig
-            done
-          fi
 
       - name: Add zenith governor
         working-directory: kernel_workspace/common
@@ -860,7 +577,7 @@ jobs:
           		     p->cpuinfo.max_freq / 100 * min(floor_pct, 80U));
           	next = clamp(next, p->min, p->max);
           	__cpufreq_driver_target(p, next, next < p->cur ?
-                        CPUFREQ_RELATION_H : CPUFREQ_RELATION_L);
+          				CPUFREQ_RELATION_H : CPUFREQ_RELATION_L);
           	mutex_unlock(&z->lock);
           	schedule_delayed_work(&z->work, zn_delay());
           }
@@ -924,71 +641,92 @@ jobs:
           cpufreq_governor_init(zenith_gov);
           MODULE_LICENSE("GPL");
           ZEN_EOF
-          echo 'obj-y += cpufreq_zenith.o' >> drivers/cpufreq/Makefile
+          grep -q 'cpufreq_zenith.o' drivers/cpufreq/Makefile || echo 'obj-y += cpufreq_zenith.o' >> drivers/cpufreq/Makefile
 
-      - name: Clean dirty flag
-        working-directory: kernel_workspace
-        run: |
-          set -euo pipefail
-          sed -i 's/-dirty//' common/scripts/setlocalversion
-          cd common
-          git add -A
-          git -c user.name="github-actions[bot]" -c user.email="github-actions[bot]@users.noreply.github.com" commit -m "Clean dirty flag" --allow-empty -q
-
-      - name: Apply custom kernel branding
+      - name: Write defconfig
         working-directory: kernel_workspace/common
         run: |
           set -euo pipefail
-          mv scripts/setlocalversion scripts/setlocalversion.orig
-          chmod +x scripts/setlocalversion.orig
-          cat > scripts/setlocalversion << 'SETLOCALVERSION_EOF'
-          #!/bin/sh
-          printf -- '-BLAZE-KSUN-STABLE\n'
-          SETLOCALVERSION_EOF
-          chmod +x scripts/setlocalversion
+          CFG=arch/arm64/configs/gki_defconfig
+          on() { for c in "$@"; do echo "CONFIG_$c=y" >> $CFG; done; }
+          off() { for c in "$@"; do echo "# CONFIG_$c is not set" >> $CFG; done; }
 
-      - name: Disable strict defconfig verification
-        working-directory: kernel_workspace
-        run: sed -i 's/check_defconfig//' ./common/build.config.gki
+          # KernelSU + SUSFS
+          on KSU KPROBES HAVE_KPROBES KPROBE_EVENTS KSU_SUSFS
+          for c in SUS_PATH SUS_MOUNT SUS_KSTAT SPOOF_UNAME ENABLE_LOG HIDE_KSU_SUSFS_SYMBOLS \
+            SPOOF_CMDLINE_OR_BOOTCONFIG OPEN_REDIRECT SUS_MAP PRIORITY_UID_FILTER; do on "KSU_SUSFS_$c"; done
+          # ptrace, eBPF, filesystems
+          on HAVE_ARCH_PTRACE PTRACE BPF BPF_SYSCALL BPF_JIT BPF_JIT_ALWAYS_ON NET_CLS_ACT NET_ACT_BPF \
+            NET_CLS_BPF CGROUP_BPF BPF_EVENTS BPF_STREAM_PARSER LWTUNNEL_BPF
+          on UNICODE NLS_UTF8 NLS_CODEPAGE_437 NLS_ISO8859_1 OVERLAY_FS KALLSYMS KALLSYMS_ALL
+          on NETWORK_FILESYSTEMS CIFS CIFS_XATTR CIFS_POSIX KEYS NTSYNC
+          # containers
+          on SYSVIPC SYSVIPC_SYSCTL POSIX_MQUEUE POSIX_MQUEUE_SYSCTL NAMESPACES IPC_NS NET_NS PID_NS \
+            USER_NS CGROUPS DEVTMPFS BINFMT_MISC BINFMT_SCRIPT MACVLAN TMPFS_POSIX_ACL TMPFS_XATTR
+          # firewall / IP sets / NAT / WireGuard
+          on IP_SET IP_SET_LIST_SET NETFILTER_XT_SET NETFILTER_XT_MATCH_ADDRTYPE \
+            NETFILTER_XT_TARGET_LOG NETFILTER_XT_MATCH_RECENT IP_NF_TARGET_REJECT IP6_NF_TARGET_REJECT \
+            IP6_NF_NAT IP6_NF_TARGET_MASQUERADE NET_ACT_CONNMARK IP_NF_TARGET_TTL IP6_NF_TARGET_HL \
+            IP6_NF_MATCH_HL WIREGUARD
+          for t in BITMAP_IP BITMAP_IPMAC BITMAP_PORT HASH_IP HASH_IPMARK HASH_IPPORT HASH_IPPORTIP \
+            HASH_IPPORTNET HASH_IPMAC HASH_MAC HASH_NETPORTNET HASH_NET HASH_NETNET HASH_NETPORT \
+            HASH_NETIFACE; do on "IP_SET_$t"; done
+          echo "CONFIG_IP_SET_MAX=65534" >> $CFG
+          # TCP / qdisc
+          on TCP_CONG_ADVANCED TCP_CONG_BBR TCP_CONG_CUBIC TCP_CONG_BIC TCP_CONG_WESTWOOD TCP_CONG_HTCP \
+            NET_SCH_FQ NET_SCH_FQ_CODEL NET_SCH_CAKE
+          if [ -f net/ipv4/tcp_bbr3.c ]; then on TCP_CONG_BBR3 DEFAULT_BBR3; else on DEFAULT_BBR; fi
+          # CPU, timer, I/O
+          on CPU_FREQ_GOV_SCHEDUTIL CPU_FREQ_DEFAULT_GOV_SCHEDUTIL
+          off WQ_POWER_EFFICIENT_DEFAULT
+          if [ "${{ github.event.inputs.enable_hz300 }}" = "true" ]; then off HZ_250; on HZ_300; fi
+          if [ "${{ github.event.inputs.disable_io_sched }}" = "true" ]; then
+            off MQ_IOSCHED_DEADLINE MQ_IOSCHED_KYBER IOSCHED_BFQ
+          fi
+          if [ "${{ github.event.inputs.enable_nomount }}" = "true" ]; then on NOMOUNT; fi
+          if [ "${{ github.event.inputs.enable_bbg }}" = "true" ]; then on BBG; fi
 
-      - name: Disable modules list verification
-        working-directory: kernel_workspace
+      - name: Branding, clean dirty flag, relax KMI checks
+        working-directory: kernel_workspace/common
         run: |
           set -euo pipefail
-          for f in common/build.config.gki common/build.config.gki.aarch64 common/build.config.common common/build.config.aarch64; do
+          REJS="$(find . -name '*.rej')"
+          [ -z "$REJS" ] || { echo "::error::leftover rejects: $REJS"; exit 1; }
+          printf '#!/bin/sh\necho -BLAZE-KSUN-STABLE\n' > scripts/setlocalversion
+          chmod +x scripts/setlocalversion
+          sed -i 's/check_defconfig//' build.config.gki
+          for f in build.config.gki build.config.gki.aarch64 build.config.common build.config.aarch64; do
             [ -f "$f" ] || continue
-            sed -i 's/^MODULES_LIST=.*/MODULES_LIST=/' "$f"
-            sed -i 's/^MODULES_ORDER=.*/MODULES_ORDER=/' "$f"
-            sed -i 's/^TRIM_NONLISTED_KMI=.*/TRIM_NONLISTED_KMI=0/' "$f"
-            sed -i 's/^KMI_SYMBOL_LIST=.*/KMI_SYMBOL_LIST=/' "$f"
-            sed -i 's/^KMI_SYMBOL_LIST_STRICT_MODE=.*/KMI_SYMBOL_LIST_STRICT_MODE=0/' "$f"
-            sed -i 's/^KMI_ENFORCED=.*/KMI_ENFORCED=0/' "$f"
+            sed -i -E 's/^(MODULES_LIST|MODULES_ORDER|KMI_SYMBOL_LIST)=.*/\1=/; s/^(TRIM_NONLISTED_KMI|KMI_SYMBOL_LIST_STRICT_MODE|KMI_ENFORCED)=.*/\1=0/' "$f"
           done
-          echo "MODULES_LIST + KMI checks disabled"
+          git add -A
+          git commit -q -m "Clean dirty flag" --allow-empty
 
       - name: Ensure generic ld exists
         working-directory: kernel_workspace
         run: |
-          set -euo pipefail
-          FOUND=0
-          while IFS= read -r LLD_PATH; do
-            BIN_DIR=$(dirname "$LLD_PATH")
-            [ -e "$BIN_DIR/ld" ] || ln -s ld.lld "$BIN_DIR/ld"
-            echo "Symlinked ld -> ld.lld in $BIN_DIR"
-            FOUND=1
+          while IFS= read -r LLD; do
+            D=$(dirname "$LLD")
+            [ -e "$D/ld" ] || ln -s ld.lld "$D/ld"
           done < <(find prebuilts-master -name 'ld.lld')
-          [ "$FOUND" -eq 1 ] || echo "::warning::no ld.lld found under prebuilts-master"
 
       - name: Build kernel
         working-directory: kernel_workspace
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 2G
+          CCACHE_COMPILERCHECK: content
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_NOHASHDIR: "true"
         run: |
           set -euo pipefail
           export KBUILD_BUILD_USER="builder"
           export KBUILD_BUILD_HOST="ci"
-          LTO=thin \
-          SKIP_MRPROPER=1 \
-          BUILD_CONFIG=common/build.config.gki.aarch64 \
-          build/build.sh -j"$(nproc)"
+          export KBUILD_BUILD_TIMESTAMP="$(git -C common log -1 --skip=1 --format=%cD 2>/dev/null || date -R)"
+          /usr/bin/ccache -z
+          LTO=thin SKIP_MRPROPER=1 BUILD_CONFIG=common/build.config.gki.aarch64 \
+            build/build.sh -j"$(nproc)" CC="/usr/bin/ccache clang"
+          /usr/bin/ccache -s
 
       - name: Verify features in final .config
         working-directory: kernel_workspace
@@ -1002,13 +740,12 @@ jobs:
           if [ "${{ github.event.inputs.enable_bbg }}" = "true" ]; then REQUIRED="$REQUIRED BBG"; fi
           if [ "${{ github.event.inputs.enable_nomount }}" = "true" ]; then REQUIRED="$REQUIRED NOMOUNT"; fi
 
-
           FAIL=0
           for c in $REQUIRED; do
             grep -q "^CONFIG_${c}=y$" "$CFG" || { echo "::error::CONFIG_${c}=y missing"; FAIL=1; }
           done
-          for c in KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_MAP; do
-            grep -q "^CONFIG_${c}=y$" "$CFG" || echo "::warning::CONFIG_${c} not in final .config (not supported by this source)"
+          for c in KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_MAP WIREGUARD CIFS IP_SET IP6_NF_NAT OVERLAY_FS; do
+            grep -q "^CONFIG_${c}=y$" "$CFG" || echo "::warning::CONFIG_${c} not in final .config"
           done
           if [ "${{ github.event.inputs.enable_hz300 }}" = "true" ]; then
             grep -q "^CONFIG_HZ=300$" "$CFG" || { echo "::error::HZ is not 300"; FAIL=1; }
@@ -1021,28 +758,21 @@ jobs:
           if [ -f common/net/ipv4/tcp_bbr3.c ]; then
             grep -q '^CONFIG_DEFAULT_TCP_CONG="bbr3"$' "$CFG" || { echo "::error::BBRv3 is not the default"; FAIL=1; }
           else
-            echo "::warning::BBRv3 was rolled back - this build uses BBR v1"
+            echo "::warning::this build uses BBR v1"
           fi
           [ -n "$(find out -name cpufreq_zenith.o)" ] || { echo "::error::zenith not built"; FAIL=1; }
           [ -n "$(find out -name tboost.o)" ] || { echo "::error::tboost.o not built"; FAIL=1; }
           exit $FAIL
 
-      - name: Locate built Image
-        working-directory: kernel_workspace
-        run: |
-          set -euo pipefail
-          IMG=$(find out -path "*dist/Image" | head -n1)
-          if [ -z "$IMG" ]; then IMG=$(find out -name "Image" | head -n1); fi
-          if [ -z "$IMG" ]; then echo "::error::No kernel Image found"; exit 1; fi
-          echo "Found Image at: $IMG"
-          echo "IMG_PATH=kernel_workspace/${IMG}" >> "$GITHUB_ENV"
-
       - name: Package AnyKernel3
         run: |
           set -euo pipefail
+          IMG=$(find kernel_workspace/out -path "*dist/Image" | head -n1)
+          [ -n "$IMG" ] || IMG=$(find kernel_workspace/out -name Image | head -n1)
+          [ -n "$IMG" ] || { echo "::error::No kernel Image found"; exit 1; }
           git clone --depth=1 https://github.com/WildKernels/AnyKernel3.git -b gki-2.0 ak3
-          cp "${{ env.IMG_PATH }}" ak3/Image
-          cp "${{ env.CFG_PATH }}" kernel.config
+          cp "$IMG" ak3/Image
+          cp "$CFG_PATH" kernel.config
           cat > ak3/zenith_auto.sh <<'SERVICE_EOF'
           #!/system/bin/sh
           GAMES="com.tencent.ig com.pubg.imobile com.pubg.krmobile com.vng.pubgmobile com.rekoo.pubgm"
@@ -1052,9 +782,6 @@ jobs:
           until [ "$(getprop sys.boot_completed)" = "1" ]; do sleep 5; done
           sleep 30
 
-          # adult site filter (Private DNS), har boot par lagta hai
-          settings put global private_dns_specifier family.cloudflare-dns.com
-          settings put global private_dns_mode hostname
           ML=/data/local/tmp/memtune.log
           : > $ML
 
@@ -1100,7 +827,6 @@ jobs:
           cat /proc/swaps >> $ML
           echo done >> $ML
 
-
           # zenith default (band karne ke liye: touch /data/local/tmp/no_zenith)
           if [ ! -f /data/local/tmp/no_zenith ]; then
             for g in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor; do echo zenith > $g; done
@@ -1118,15 +844,15 @@ jobs:
             if [ "$1" = game ]; then
               [ -f $U ] && { USTOCK=$(cat $U); echo 20 > $U; }
               cmd game mode performance "$pkg" >/dev/null 2>&1
-            echo 1 > /proc/game_mode 2>/dev/null
+              echo 1 > /proc/game_mode 2>/dev/null
               cmd wifi force-low-latency-mode enabled >/dev/null 2>&1
             else
               [ -n "$USTOCK" ] && echo "$USTOCK" > $U
               cmd wifi force-low-latency-mode disabled >/dev/null 2>&1
-            echo 0 > /proc/game_mode 2>/dev/null
+              echo 0 > /proc/game_mode 2>/dev/null
             fi
           }
-          
+
           apply() {
             zp=/sys/module/cpufreq_zenith/parameters
             if [ "$1" = game ]; then up=65; sm=10; dn=6; fl=35; else up=80; sm=20; dn=3; fl=0; fi
