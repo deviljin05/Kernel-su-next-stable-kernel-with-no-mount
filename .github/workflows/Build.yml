@@ -53,7 +53,7 @@ jobs:
     timeout-minutes: 180
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Free up disk space
         run: |
@@ -788,6 +788,8 @@ jobs:
           module_param(sample_ms, uint, 0644);
           static unsigned int down_samples = 3;	/* freq girane se pehle intezar */
           module_param(down_samples, uint, 0644);
+          static unsigned int floor_pct;	/* max freq ka minimum %, 0 = off */
+          module_param(floor_pct, uint, 0644);
 
           struct zn_policy {
           	struct cpufreq_policy *policy;
@@ -841,7 +843,13 @@ jobs:
           		else if (++z->low < down_samples)
           			next = p->cur;
           	}
-          	__cpufreq_driver_target(p, next, CPUFREQ_RELATION_L);
+          	/* ek dum girane ke bajaye har sample mein max 25% neeche */
+          	next = max(next, p->cur - p->cur / 4);
+          	next = max_t(unsigned int, next,
+          		     p->cpuinfo.max_freq / 100 * min(floor_pct, 80U));
+          	next = clamp(next, p->min, p->max);
+          	__cpufreq_driver_target(p, next, next < p->cur ?
+                        CPUFREQ_RELATION_H : CPUFREQ_RELATION_L);
           	mutex_unlock(&z->lock);
           	schedule_delayed_work(&z->work, zn_delay());
           }
@@ -1033,6 +1041,9 @@ jobs:
           until [ "$(getprop sys.boot_completed)" = "1" ]; do sleep 5; done
           sleep 30
 
+          # adult site filter (Private DNS), har boot par lagta hai
+          settings put global private_dns_specifier family.cloudflare-dns.com
+          settings put global private_dns_mode hostname
           ML=/data/local/tmp/memtune.log
           : > $ML
 
@@ -1107,8 +1118,8 @@ jobs:
           
           apply() {
             zp=/sys/module/cpufreq_zenith/parameters
-            if [ "$1" = game ]; then up=65; sm=10; dn=6; else up=80; sm=20; dn=3; fi
-            echo $up > $zp/up_load; echo $sm > $zp/sample_ms; echo $dn > $zp/down_samples
+            if [ "$1" = game ]; then up=65; sm=10; dn=6; fl=35; else up=80; sm=20; dn=3; fl=0; fi
+            echo $up > $zp/up_load; echo $sm > $zp/sample_ms; echo $dn > $zp/down_samples; echo $fl > $zp/floor_pct
             # ROM ne governor badla ho to wapas zenith
             if [ ! -f /data/local/tmp/no_zenith ]; then
               for g in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor; do echo zenith > $g; done
@@ -1163,7 +1174,7 @@ jobs:
           ls -lh "$ZIP"
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ github.event.inputs.device_name }}-build
           path: |
