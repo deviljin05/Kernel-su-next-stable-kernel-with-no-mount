@@ -616,19 +616,27 @@ jobs:
               echo "::warning::lockdep fix skipped (may already be present)"
             fi
           fi
-          NTSYNC_OK=1
           for p in ntsync_compat_android12-5.10.patch ntsync_base.patch; do
             curl -fLSs --retry 3 -o "/tmp/$p" "$WK/kernel_patches/main/common/ntsync/$p"
           done
-          if patch -p1 --forward --dry-run < /tmp/ntsync_compat_android12-5.10.patch >/dev/null 2>&1 && \
-             patch -p1 --forward --dry-run < /tmp/ntsync_base.patch >/dev/null 2>&1; then
-            patch -p1 --forward < /tmp/ntsync_compat_android12-5.10.patch
-            patch -p1 --forward < /tmp/ntsync_base.patch
+          NTSYNC_OK=1
+          for p in ntsync_compat_android12-5.10.patch ntsync_base.patch; do
+            if ! patch -p1 --forward --dry-run < "/tmp/$p" >/dev/null 2>&1; then
+              NTSYNC_OK=0
+              echo "::warning::$p failed dry-run — NTSync will be skipped"
+            fi
+          done
+          if [ "$NTSYNC_OK" = "1" ]; then
+            for p in ntsync_compat_android12-5.10.patch ntsync_base.patch; do
+              if ! patch -p1 --forward < "/tmp/$p" >/dev/null 2>&1; then
+                echo "::error::$p failed during apply despite successful dry-run — aborting"
+                exit 1
+              fi
+            done
             echo "CONFIG_NTSYNC=y" >> arch/arm64/configs/gki_defconfig
             echo "[ok] NTSync applied"
           else
-            NTSYNC_OK=0
-            echo "::warning::NTSync patches failed dry-run — skipping (kernel will build without NTSync)"
+            echo "::warning::NTSync skipped (this build will not have NTSync)"
           fi
 
       - name: Apply Droidspaces kABI-safe patches
@@ -909,7 +917,7 @@ jobs:
           	unsigned int cpu, load, max_load = 0;
 
           	for_each_cpu(cpu, z->policy->cpus) {
-          		u64 wall, idle = get_cpu_idle_time(cpu, &wall, 1);
+          		u64 wall, idle = get_cpu_idle_time_us(cpu, &wall);
           		u64 dw = wall - z->wall[cpu], di = idle - z->idle[cpu];
 
           		z->wall[cpu] = wall;
@@ -1009,7 +1017,18 @@ jobs:
           	.limits = zn_limits,
           };
 
-          cpufreq_governor_init(zenith_gov);
+          static int __init zenith_gov_init(void)
+          {
+          	return cpufreq_register_governor(&zenith_gov);
+          }
+          module_init(zenith_gov_init);
+
+          static void __exit zenith_gov_exit(void)
+          {
+          	cpufreq_unregister_governor(&zenith_gov);
+          }
+          module_exit(zenith_gov_exit);
+
           MODULE_LICENSE("GPL");
           ZEN_EOF
           grep -q 'cpufreq_zenith.o' drivers/cpufreq/Makefile || echo 'obj-y += cpufreq_zenith.o' >> drivers/cpufreq/Makefile
