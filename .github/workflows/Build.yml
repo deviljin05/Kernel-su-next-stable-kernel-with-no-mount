@@ -471,6 +471,10 @@ jobs:
           git clone --depth=1 https://github.com/WildKernels/kernel_patches.git /tmp/wildpatches
           BBRV3_PATCH="/tmp/wildpatches/common/bbrv3/0001-net-tcp-backport-BBRv3-to-android12-5.10.patch"
           if [ -f "$BBRV3_PATCH" ]; then
+            # keep a copy so rollback does not wipe earlier (SUSFS) edits
+            mkdir -p /tmp/bbr_backup
+            grep '^+++ ' "$BBRV3_PATCH" | sed -E 's/^\+\+\+ [ab]\///; s/[[:space:]].*$//' | grep -v '^/dev/null' |
+              while read -r f; do [ -f "$f" ] && cp --parents "$f" /tmp/bbr_backup/ || true; done
             patch -p1 < "$BBRV3_PATCH" || {
               echo "::warning::BBRv3 patch had rejects — check .rej files below";
               find . -name "*.rej";
@@ -500,8 +504,8 @@ jobs:
             echo "::warning::BBRv3 could not be fully applied — rolling back to BBR v1"
             if [ -f "$BBRV3_PATCH" ]; then
               for f in $(grep '^+++ ' "$BBRV3_PATCH" | sed -E 's/^\+\+\+ [ab]\///; s/[[:space:]].*$//' | grep -v '^/dev/null'); do
-                if git ls-files --error-unmatch "$f" >/dev/null 2>&1; then
-                  git checkout -- "$f"
+                if [ -f "/tmp/bbr_backup/$f" ]; then
+                  cp "/tmp/bbr_backup/$f" "$f"
                 else
                   rm -f "$f"
                 fi
@@ -620,22 +624,22 @@ jobs:
             curl -fLSs --retry 3 -o "/tmp/$p" "$WK/kernel_patches/main/common/ntsync/$p"
           done
           NTSYNC_OK=1
+          APPLIED=()
           for p in ntsync_compat_android12-5.10.patch ntsync_base.patch; do
-            if ! patch -p1 --forward --dry-run < "/tmp/$p" >/dev/null 2>&1; then
+            if patch -p1 --forward --dry-run < "/tmp/$p" >/dev/null 2>&1; then
+              patch -p1 --forward --no-backup-if-mismatch < "/tmp/$p"
+              APPLIED=("$p" "${APPLIED[@]}")
+            else
+              echo "::warning::$p failed dry-run"
               NTSYNC_OK=0
-              echo "::warning::$p failed dry-run — NTSync will be skipped"
+              break
             fi
           done
           if [ "$NTSYNC_OK" = "1" ]; then
-            for p in ntsync_compat_android12-5.10.patch ntsync_base.patch; do
-              if ! patch -p1 --forward < "/tmp/$p" >/dev/null 2>&1; then
-                echo "::error::$p failed during apply despite successful dry-run — aborting"
-                exit 1
-              fi
-            done
             echo "CONFIG_NTSYNC=y" >> arch/arm64/configs/gki_defconfig
             echo "[ok] NTSync applied"
           else
+            for p in "${APPLIED[@]}"; do patch -p1 -R -f --no-backup-if-mismatch < "/tmp/$p"; done
             echo "::warning::NTSync skipped (this build will not have NTSync)"
           fi
 
@@ -897,12 +901,15 @@ jobs:
           module_param(down_samples, uint, 0644);
           static unsigned int floor_pct;	/* max freq ka minimum %, 0 = off */
           module_param(floor_pct, uint, 0644);
+          static unsigned int burst_delta;	/* load itna achanak barhe to max, 0 = off */
+          module_param(burst_delta, uint, 0644);
 
           struct zn_policy {
           	struct cpufreq_policy *policy;
           	struct delayed_work work;
           	struct mutex lock;
           	unsigned int low;
+          	unsigned int prev_load;
           	u64 idle[NR_CPUS];
           	u64 wall[NR_CPUS];
           };
@@ -935,12 +942,16 @@ jobs:
           	struct zn_policy *z = container_of(to_delayed_work(work),
           					   struct zn_policy, work);
           	struct cpufreq_policy *p = z->policy;
-          	unsigned int up, load, next;
+          	unsigned int up, load, next, delta;
+          	bool burst;
 
           	mutex_lock(&z->lock);
           	up = clamp(up_load, 10U, 100U);
           	load = zn_load(z);
-          	if (load >= up) {
+          	delta = READ_ONCE(burst_delta);
+          	burst = delta && load >= 50 && load >= z->prev_load + min(delta, 100U);
+          	z->prev_load = load;
+          	if (load >= up || burst) {
           		next = p->max;
           		z->low = 0;
           	} else {
@@ -986,6 +997,7 @@ jobs:
 
           	z->low = 0;
           	zn_load(z);
+          	z->prev_load = 100;
           	schedule_delayed_work(&z->work, zn_delay());
           	return 0;
           }
@@ -1068,6 +1080,17 @@ jobs:
             USB_CONFIGFS_ECM_SUBSET USB_CONFIGFS_EEM; do
             echo "CONFIG_${c}=y" >> gki_defconfig
           done
+
+      - name: Check for rejected patch hunks
+        working-directory: kernel_workspace/common
+        run: |
+          set -euo pipefail
+          REJS="$(find . -name '*.rej')"
+          if [ -n "$REJS" ]; then
+            echo "$REJS"
+            echo "::error::half-applied patches found, refusing to build"
+            exit 1
+          fi
 
       - name: Clean dirty flag
         working-directory: kernel_workspace
@@ -1217,8 +1240,7 @@ jobs:
 
           Z=/dev/block/zram0
           S=/sys/block/zram0
-          ZRAM_DONE=/data/local/tmp/zram_configured
-          if [ ! -f $ZRAM_DONE ] && [ -e $Z ] && grep -q lz4 $S/comp_algorithm; then
+          if [ -e $Z ] && grep -q lz4 $S/comp_algorithm; then
             kb=$(awk '/MemTotal/{print $2}' /proc/meminfo)
             old_size=$(cat $S/disksize)
             old_alg=$(sed 's/.*\[\(.*\)\].*/\1/' $S/comp_algorithm)
@@ -1236,7 +1258,6 @@ jobs:
             else
               echo "zram nahi badla" >> $ML
             fi
-            touch $ZRAM_DONE
           fi
 
           echo 100 > /proc/sys/vm/swappiness
@@ -1272,14 +1293,15 @@ jobs:
             mode="$1"
             zp=/sys/module/cpufreq_zenith/parameters
             if [ "$mode" = game ]; then
-              up=65; sm=10; dn=6; fl=35; pct=70; ms=150; us=20
+              up=65; sm=10; dn=6; fl=35; pct=70; ms=150; us=20; bd=25
             else
-              up=80; sm=20; dn=3; fl=0; pct=40; ms=60; us=""
+              up=80; sm=20; dn=3; fl=0; pct=40; ms=60; us=""; bd=0
             fi
             echo $up > $zp/up_load
             echo $sm > $zp/sample_ms
             echo $dn > $zp/down_samples
             echo $fl > $zp/floor_pct
+            echo $bd > $zp/burst_delta
             if [ ! -f /data/local/tmp/no_zenith ]; then
               for g in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor; do echo zenith > $g; done
             fi
@@ -1312,12 +1334,9 @@ jobs:
           while true; do
             want=daily
             pkg=""
+            top=$(dumpsys activity activities 2>/dev/null | grep -m1 -E 'topResumedActivity|mResumedActivity|ResumedActivity:')
             for g in $GAMES; do
-              if pidof "$g" >/dev/null 2>&1; then
-                want=game
-                pkg=$g
-                break
-              fi
+              case "$top" in *" $g/"*) want=game; pkg=$g; break ;; esac
             done
             temp=$(cat /sys/class/power_supply/battery/temp 2>/dev/null)
             [ "${temp:-0}" -ge 440 ] && hot=1
